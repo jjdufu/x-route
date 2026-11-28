@@ -263,6 +263,91 @@ fn cgroup_escape_tree_skips_dead_pid() -> Result<(), Failure> {
     )
 }
 
+/// 守护进程与看门狗同一次异常退出共享去重键，第二次调用不重复记 ERROR，且客机运行态文件全部清理。
+///
+/// # Errors
+///
+/// 目录准备或断言失败时返回错误。
+#[test]
+fn emergency_teardown_dedup_and_cleanup() -> Result<(), Failure> {
+    let tmp = ensure_ok(TempDir::new(), "临时目录")?;
+    let mut env = env_at(&tmp.path().join("data"));
+    env.moddir = tmp.path().join("mod");
+    let guest_dir = env.run_dir().join("guest/guest");
+    for dir in [
+        env.run_dir(),
+        env.xr_data.join("config"),
+        env.xr_data.join("log"),
+        guest_dir.clone(),
+        env.moddir.join("scripts"),
+    ] {
+        ensure_ok(fs::create_dir_all(&dir), "建测试目录")?;
+    }
+    ensure_ok(
+        fs::write(env.moddir.join("scripts/net.sh"), "#!/bin/sh\nexit 0\n"),
+        "写假 net.sh",
+    )?;
+    ensure_ok(
+        fs::write(env.run_dir().join("state"), "stable\n"),
+        "写 state",
+    )?;
+    ensure_ok(
+        fs::write(env.run_dir().join("net.gw"), "block\n"),
+        "写 net.gw",
+    )?;
+    for name in ["openclash.status", "openvpn.status", "hotspot", "ipv6"] {
+        ensure_ok(fs::write(guest_dir.join(name), "up\n"), "写客机状态")?;
+    }
+    ensure_eq(
+        &super::teardown_key("crosvm 已退出：err（看门狗）"),
+        &"crosvm 已退出：err",
+        "去重键去掉看门狗后缀",
+    )?;
+    super::emergency_teardown(&env, "crosvm 已退出：err");
+    super::emergency_teardown(&env, "crosvm 已退出：err（看门狗）");
+    let mlog = fs::read_to_string(env.module_log()).unwrap_or_default();
+    ensure_eq(
+        &mlog.matches("异常退出").count(),
+        &1_usize,
+        "同一次异常退出只记一条 ERROR",
+    )?;
+    for name in ["openclash.status", "openvpn.status", "hotspot", "ipv6"] {
+        ensure(
+            !guest_dir.join(name).exists(),
+            &format!("已清理客机状态 {name}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// `vm_exit_reason` 优先提取 `WARN`/`ERROR`/`crashed` 关键行并保持简洁。
+///
+/// # Errors
+///
+/// 目录准备或断言失败时返回错误。
+#[test]
+fn vm_exit_reason_extracts_salient_lines() -> Result<(), Failure> {
+    let tmp = ensure_ok(TempDir::new(), "临时目录")?;
+    let env = env_at(&tmp.path().join("data"));
+    for dir in [env.run_dir(), env.xr_data.join("log")] {
+        ensure_ok(fs::create_dir_all(&dir), "建目录")?;
+    }
+    let sample = concat!(
+        "=== xr crosvm start 1\n",
+        "[2026-11-28 INFO crosvm] normal boot\n",
+        "[2026-11-28 WARN hypervisor::gunyah] unknown gh exit reason: 3\n",
+        "[2026-11-28 ERROR crosvm::vcpu] vcpu hit unknown error: Invalid argument\n",
+        "[2026-11-28 INFO crosvm] vcpu crashed\n",
+    );
+    ensure_ok(fs::write(env.vmm_log(), sample), "写 vmm.log")?;
+    let reason = super::vm_exit_reason(&env);
+    ensure(
+        reason.contains("unknown gh exit reason: 3") && reason.contains("vcpu crashed"),
+        &format!("提取关键行：{reason}"),
+    )?;
+    ensure(!reason.contains("normal boot"), "过滤掉普通启动日志")
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1_000))]
 

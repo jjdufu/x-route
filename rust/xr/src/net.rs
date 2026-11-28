@@ -29,16 +29,16 @@ use crate::net::common::{NetCtx, trigger_diag_snap_bg};
 use crate::net::hotspot::{hs_fwd6_rules, hs_sync, hs_tap_down, hs_tap_up, vm_alive, vm_is_ready};
 use crate::net::ipv6::{
     v6_nft_setup, v6_nft_sync, v6_nft_teardown, v6_proxy_remove, v6_proxy_sync, v6_src_fingerprint,
-    vm_v6,
+    v6_tether_offload_restore, vm_v6,
 };
 use crate::net::vpn_routes::{
-    routes_clear, routes_file_cksum, routes_reassert, routes_sync, tether_ifaces,
+    is_p2p_iface, routes_clear, routes_file_cksum, routes_reassert, routes_sync, tether_ifaces,
 };
 use crate::out::emit;
 use crate::sys::exec::note_exec_result;
 use crate::sys::fsx;
 use crate::sys::spawn;
-use crate::sys::{LockWait, PathLock, send_signal};
+use crate::sys::{LockWait, PathLock, is_pid_running, send_signal};
 use crate::traffic::{acct_hooks, acct_present, acct_present6, acct_setup, acct_teardown};
 
 /// 网关模式（`global`）下全局路由规则的优先级。
@@ -161,19 +161,19 @@ pub(crate) fn upstream_out6(ctx: &NetCtx<'_>, up: &str) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// 按 `XR_EXPOSE` 计算需要开放管理访问的接口：`lan` 为共享网络接口，`all` 再加上游；蜂窝网卡始终排除。
+/// 按 `XR_EXPOSE` 计算需要开放管理访问的接口：`lan` 为共享网络接口，`all` 再加上游；蜂窝与 Wi-Fi Direct/Aware 网卡始终排除。
 #[must_use]
 pub(crate) fn expose_ifaces(ctx: &NetCtx<'_>, up: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     match ctx.cfg.expose() {
         "lan" => {
-            for i in tether_ifaces(ctx) {
-                set.extend(iter::once(i));
+            for iface in tether_ifaces(ctx) {
+                set.extend(iter::once(iface));
             }
         }
         "all" => {
-            for i in tether_ifaces(ctx) {
-                set.extend(iter::once(i));
+            for iface in tether_ifaces(ctx) {
+                set.extend(iter::once(iface));
             }
             if !up.is_empty() {
                 set.extend(iter::once(up.to_owned()));
@@ -181,7 +181,9 @@ pub(crate) fn expose_ifaces(ctx: &NetCtx<'_>, up: &str) -> Vec<String> {
         }
         _ => {}
     }
-    set.into_iter().filter(|i| !is_cell_iface(i)).collect()
+    set.into_iter()
+        .filter(|iface| !is_cell_iface(iface) && !is_p2p_iface(iface))
+        .collect()
 }
 
 /// `xr0` 应使用的 MTU：出口接口 MTU 与上游默认路由 `mtu` 中的最小值，不低于 1280、不高于 1500。
@@ -820,12 +822,18 @@ fn record_upstream_change(ctx: &NetCtx<'_>, plan: &SyncPlan, old_up: &str, old_o
         "net",
         &format!("上游 {old_disp} -> {new_disp}（出口 {outs_disp}）"),
     );
+    let old_outs_disp = old_outs_raw.trim();
+    let old_outs_show = if old_outs_disp.is_empty() {
+        "无"
+    } else {
+        old_outs_disp
+    };
     dlog(
         env,
         cfg,
         "net",
         &format!(
-            "上游变化：{old_disp}({old_outs_raw}) -> {new_disp}({outs_disp})，IPv6 出口 {v6_outs_disp}"
+            "上游变化：{old_disp}({old_outs_show}) -> {new_disp}({outs_disp})，IPv6 出口 {v6_outs_disp}"
         ),
     );
     if !old_up.is_empty() || !old_outs_raw.trim().is_empty() {
@@ -1455,9 +1463,10 @@ fn watch_state(ctx: &NetCtx<'_>) -> (String, Vec<String>) {
             cfg,
             "watch",
             &format!(
-                "状态变化触发同步：上游 {}->{up} 接管 {gw_trimmed}->{want_gw} 暴露 [{}]->[{ex_str}] MTU {}->{mtu_now}",
+                "状态变化触发同步：上游 {}->{up} 接管 {gw_trimmed}->{want_gw} 暴露 [{}]->[{}] MTU {}->{mtu_now}",
                 old_up.trim(),
                 old_ex.trim(),
+                ex_str.trim(),
                 old_mtu.trim()
             ),
         );
@@ -1467,14 +1476,20 @@ fn watch_state(ctx: &NetCtx<'_>) -> (String, Vec<String>) {
     (up, outs)
 }
 
-/// 规则列表 `rules` 中没有以 `<优先级>:` 开头且含 `needle` 的条目时，用 `args`（`rule add pref <优先级> …`）补加；
-/// `use_v6` 决定走 `ip` 还是 `ip -6`。
-fn ensure_rule(ctx: &NetCtx<'_>, use_v6: bool, rules: &str, needle: &str, args: &[&str]) {
-    let head = format!("{}:", args.get(3).copied().unwrap_or_default());
-    if rules
+/// 规则列表 `rules` 中存在以 `<pref>:` 开头且同时包含全部 `needles` 的条目时返回 true（不依赖 `ip rule` 字段输出顺序）。
+#[must_use]
+pub fn rule_has(rules: &str, pref: &str, needles: &[&str]) -> bool {
+    let head = format!("{pref}:");
+    rules
         .lines()
-        .any(|line| line.starts_with(&head) && line.contains(needle))
-    {
+        .any(|line| line.starts_with(&head) && needles.iter().all(|needle| line.contains(needle)))
+}
+
+/// 规则列表 `rules` 中没有以 `<优先级>:` 开头且含全部 `needles` 的条目时，用 `args`（`rule add pref <优先级> …`）补加；
+/// `use_v6` 决定走 `ip` 还是 `ip -6`。
+fn ensure_rule(ctx: &NetCtx<'_>, use_v6: bool, rules: &str, needles: &[&str], args: &[&str]) {
+    let pref = args.get(3).copied().unwrap_or_default();
+    if rule_has(rules, pref, needles) {
         return;
     }
     if use_v6 {
@@ -1492,12 +1507,13 @@ fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
     {
         return;
     }
-    let fake_needle = format!("iif lo to {FAKEIP_CIDR} lookup {GW_TABLE}");
+    let to_fake = format!("to {FAKEIP_CIDR}");
+    let gw_needle = format!("lookup {GW_TABLE}");
     ensure_rule(
         ctx,
         false,
         rules4,
-        &fake_needle,
+        &["iif lo", &to_fake, &gw_needle],
         &[
             "rule",
             "add",
@@ -1511,19 +1527,18 @@ fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
             GW_TABLE,
         ],
     );
-    let gw_needle = format!("lookup {GW_TABLE}");
     ensure_rule(
         ctx,
         false,
         rules4,
-        &gw_needle,
+        &[&gw_needle],
         &["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE],
     );
     ensure_rule(
         ctx,
         true,
         rules6,
-        &gw_needle,
+        &[&gw_needle],
         &["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE],
     );
 }
@@ -1537,7 +1552,7 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
         ctx,
         false,
         &rules4,
-        &to4,
+        &[&to4],
         &["rule", "add", "pref", "4800", "to", net4, "lookup", tbl],
     );
     let rules6 = ctx.ip6(&["rule"]).stdout;
@@ -1546,7 +1561,7 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
         ctx,
         true,
         &rules6,
-        &to6,
+        &[&to6],
         &["rule", "add", "pref", "4800", "to", net6, "lookup", tbl],
     );
     reassert_gw_rules(ctx, &rules4, &rules6);
@@ -1554,7 +1569,7 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
         return;
     }
     let iif = format!("iif {XR_IF}");
-    let iif_up = format!("iif {XR_IF} lookup {up}");
+    let lookup_up = format!("lookup {up}");
     for use_v6 in [false, true] {
         let rules_out = if use_v6 {
             ctx.ip6(&["rule"]).stdout
@@ -1565,14 +1580,14 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
             ctx,
             use_v6,
             &rules_out,
-            &iif,
+            &[&iif],
             &["rule", "add", "pref", "18800", "iif", XR_IF, "lookup", tbl],
         );
         ensure_rule(
             ctx,
             use_v6,
             &rules_out,
-            &iif_up,
+            &[&iif, &lookup_up],
             &["rule", "add", "pref", "18900", "iif", XR_IF, "lookup", up],
         );
     }
@@ -1735,17 +1750,26 @@ pub(crate) fn watch(env: &Env) -> i32 {
     0
 }
 
-/// 通知对账循环退出；`pid` 文件存在但进程已不在时记一条调试日志。
+/// 通知对账循环退出并短暂等待其结束；`pid` 文件存在但进程已不在时记一条调试日志。
 fn stop_watch(env: &Env, cfg: &Config) {
-    if let Ok(w) = fs::read_to_string(env.run_dir().join("net_watch.pid"))
-        && !send_signal(&w, rustix::process::Signal::TERM)
-    {
+    let Ok(pid_raw) = fs::read_to_string(env.run_dir().join("net_watch.pid")) else {
+        return;
+    };
+    let pid_s = pid_raw.trim();
+    if !send_signal(pid_s, rustix::process::Signal::TERM) {
         dlog(
             env,
             cfg,
             "net",
-            &format!("net_watch（pid {}）已不在，无需停止", w.trim()),
+            &format!("net_watch（pid {pid_s}）已不在，无需停止"),
         );
+        return;
+    }
+    for _ in 0_u32..40_u32 {
+        if !is_pid_running(env, pid_s) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1806,7 +1830,7 @@ fn remove_local(ctx: &NetCtx<'_>) {
     ctx.ip_run(&["link", "del", XR_IF]);
 }
 
-/// 删除 `run/net.*`、`routes.active`、`ip_forward.orig` 与 `net_watch.pid`。
+/// 删除 `run/net.*`、`routes.active`、`ip_forward.orig`、`tether_offload.orig` 与 `net_watch.pid`。
 fn clear_net_state(env: &Env) {
     let run = env.run_dir();
     if let Ok(entries) = fs::read_dir(&run) {
@@ -1821,21 +1845,21 @@ fn clear_net_state(env: &Env) {
     fsx::remove_logged(env, run.join("routes.active"));
     fsx::remove_logged(env, run.join("routes.rejected"));
     fsx::remove_logged(env, run.join("ip_forward.orig"));
+    fsx::remove_logged(env, run.join("tether_offload.orig"));
     fsx::remove_logged(env, run.join("net_watch.pid"));
 }
 
-/// `xr net down`：停止对账循环，拆除网关、`IPv6` 代理、路由、链与 `xr0`，清理 `run/net.*` 状态文件；返回退出码。
+/// `xr net down`：停止对账循环，全程持锁拆除网关、`IPv6` 代理、路由、链与 `xr0`，清理 `run/net.*` 状态文件；返回退出码。
 #[must_use]
 pub(crate) fn down(env: &Env) -> i32 {
     let cfg = Config::load(env);
     let ctx = NetCtx::new(env, &cfg);
 
     stop_watch(env, &cfg);
-    {
-        let _lock = net_lock(env);
-        hs_tap_down(&ctx);
-    }
+    let _lock = net_lock(env);
+    hs_tap_down(&ctx);
     v6_proxy_remove(&ctx, Some("XRouter 网络停止"));
+    v6_tether_offload_restore(&ctx);
     v6_nft_teardown(env);
     gw_remove(&ctx);
     routes_clear(&ctx);

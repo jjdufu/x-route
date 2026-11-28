@@ -163,11 +163,27 @@ impl<'a> NetCtx<'a> {
     }
 }
 
-/// 调试开关打开时在后台启动 `xr internal diag-snap <reason>` 抓一次网络快照，不等待。
+/// 后台自动诊断快照的最小冷却时间（秒），防止高频网络抖动重复触发冲刷调试日志。
+const DIAG_SNAP_COOLDOWN_SEC: u64 = 15;
+
+/// 调试开关打开时在后台启动 `xr internal diag-snap <reason>` 抓一次网络快照，不等待；已有快照在跑或冷却期内跳过。
 pub(crate) fn trigger_diag_snap_bg(env: &Env, cfg: &Config, reason: &str) {
     if !cfg.debug_on() {
         return;
     }
+    let run = env.run_dir();
+    if run.join(".snap.lock").exists() {
+        return;
+    }
+    let ts_path = run.join(".snap.ts");
+    let now = log::unix_now();
+    if let Ok(raw) = fs::read_to_string(&ts_path)
+        && let Ok(last) = raw.trim().parse::<u64>()
+        && now.saturating_sub(last) < DIAG_SNAP_COOLDOWN_SEC
+    {
+        return;
+    }
+    fsx::write_logged(env, ts_path, format!("{now}\n"));
     let exe = env.self_exe();
     let child = Command::new(exe)
         .args(["internal", "diag-snap", reason])

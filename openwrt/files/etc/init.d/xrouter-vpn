@@ -45,13 +45,12 @@ write_ovpn_conf() { # $1=实例名 $2=源ovpn $3=配置ID（多配置模式）
     echo "down /etc/openvpn/xrouter-down.sh"
     echo "route-up /etc/openvpn/xrouter-up.sh"
     # 性能（写在用户配置之后，同名选项以此为准；不改加密协商，不影响单文件无密码 .ovpn）：
-    #   OpenVPN 2.6 默认协商 AES-256-GCM / AES-128-GCM / ChaCha20，OpenSSL 走 ARMv8 AES 指令（硬件加速）；
-    #   收发缓冲 512KB（sysctl 已放宽 rmem_max / wmem_max），UDP 下 fast-io 少一次 poll，tun 发送队列 500。
+    #   OpenVPN 2.6+ 默认协商 AES-256-GCM / AES-128-GCM / ChaCha20，OpenSSL 走 ARMv8 AES 指令（硬件加速）；
+    #   收发缓冲 512KB（sysctl 已放宽 rmem_max / wmem_max），tun 发送队列 500。
     #   MTU / MSS 不写死：由 xrouter-tunmtu 按上游 MTU 动态设置内核 tun 网卡与 nft MSS 钳制。
     grep -qE '^[[:space:]]*sndbuf[[:space:]]' "$_src" || echo "sndbuf 524288"
     grep -qE '^[[:space:]]*rcvbuf[[:space:]]' "$_src" || echo "rcvbuf 524288"
     grep -qE '^[[:space:]]*txqueuelen[[:space:]]' "$_src" || echo "txqueuelen 500"
-    grep -qiE '^[[:space:]]*(proto[[:space:]]+tcp|remote[[:space:]].*[[:space:]]tcp)' "$_src" || echo "fast-io"
   } > "/etc/openvpn/${_sec}.conf"
 }
 

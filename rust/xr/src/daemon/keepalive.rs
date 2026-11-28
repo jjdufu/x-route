@@ -21,7 +21,7 @@ use crate::sys;
 use crate::sys::exec::note_status;
 use crate::sys::fsx;
 use crate::sys::send_signal_logged;
-use crate::sys::{is_pid_running, proc_cmdline, shutdown_note};
+use crate::sys::{LockWait, PathLock, is_pid_running, proc_cmdline, shutdown_note};
 use crate::traffic::acct_total;
 use crate::vm;
 use crate::vm::run_net_hook;
@@ -451,7 +451,36 @@ pub fn vm_guest_reset_pending(env: &Env) -> bool {
     fs::read_to_string(env.vmm_log()).is_ok_and(|text| vmm_has_guest_reset(&text))
 }
 
-/// `crosvm` 的退出原因：仍在运行时说明仍在运行，否则取最近一次运行的 `vmm.log` 最后 8 行。
+/// 清理虚拟机退出后的客机运行态上报文件（`OpenClash`、`OpenVPN`、热点、`IPv6`），避免停机后残留旧状态。
+pub(crate) fn clear_guest_runtime_state(env: &Env) {
+    let guest_dir = env.run_dir().join("guest/guest");
+    for name in [
+        "openclash.status",
+        "openvpn.status",
+        "openvpn.addr",
+        "openvpn.if",
+        "openvpn.tunnels",
+        "openvpn.routes",
+        "hotspot",
+        "ipv6",
+    ] {
+        fsx::remove_logged(env, guest_dir.join(name));
+    }
+}
+
+/// 去掉异常原因末尾的触发来源后缀（如 `（看门狗）`），使守护进程与看门狗对同一次崩溃共享去重键。
+#[must_use]
+pub(crate) fn teardown_key(why: &str) -> &str {
+    let trimmed = why.trim();
+    for suffix in ["（看门狗）", "（xr0 无载波或虚拟机已死，规则仍在）"] {
+        if let Some(base) = trimmed.strip_suffix(suffix) {
+            return base.trim();
+        }
+    }
+    trimmed
+}
+
+/// `crosvm` 的退出原因：仍在运行时说明仍在运行，否则取最近一次运行的 `vmm.log` 关键错误行（最多 4 行，上限 320 字符）。
 #[must_use]
 pub fn vm_exit_reason(env: &Env) -> String {
     let pid_text = fs::read_to_string(env.run_dir().join("crosvm.pid"))
@@ -463,15 +492,35 @@ pub fn vm_exit_reason(env: &Env) -> String {
     }
     if let Ok(vmm) = fs::read_to_string(env.vmm_log()) {
         let cur = vmm_last_run_slice(&vmm);
-        let lines: Vec<&str> = cur.lines().collect();
-        let start = lines.len().saturating_sub(8);
-        let tail = lines
+        let non_empty: Vec<&str> = cur
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let salient: Vec<&str> = non_empty
+            .iter()
+            .copied()
+            .filter(|line| {
+                line.contains("ERROR")
+                    || line.contains("WARN")
+                    || line.contains("crashed")
+                    || line.contains("panic")
+            })
+            .collect();
+        let src = if salient.is_empty() {
+            &non_empty
+        } else {
+            &salient
+        };
+        let start = src.len().saturating_sub(4);
+        let joined: String = src
             .get(start..)
             .unwrap_or(&[])
-            .join(" ")
-            .split_whitespace()
+            .iter()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
-            .join(" ");
+            .join(" | ");
+        let tail: String = joined.chars().take(320).collect();
         if !tail.is_empty() {
             return format!("crosvm 已退出：{tail}");
         }
@@ -496,10 +545,10 @@ fn teardown_on_shutdown(env: &Env) {
         run.join("state"),
         run.join("ready_at"),
         run.join("crosvm.pid"),
-        run.join("guest/guest/openclash.status"),
     ] {
         fsx::remove_logged(env, file_path);
     }
+    clear_guest_runtime_state(env);
     routes_emergency_down(env);
     sys::wakelock_off(env);
     fsx::remove_logged(env, run.join("net.gw"));
@@ -522,22 +571,30 @@ fn finish_stop(env: &Env) {
         run.join("ready_at"),
         run.join("crosvm.pid"),
         run.join("stopping"),
-        run.join("guest/guest/openclash.status"),
         env.fuse_file(),
         env.boot_log(),
     ] {
         fsx::remove_logged(env, path);
     }
+    clear_guest_runtime_state(env);
     routes_emergency_down(env);
     sys::wakelock_off(env);
     notify_cancel(env);
 }
 
-/// `crosvm` 异常退出后的紧急清理：关机中只做必要清理；否则停止分流、撤销网络、清理运行状态，并记 ERROR"异常退出"。
-///
-/// 停止流程未完成（`run/stopping` 残留且进程已不在）时补全清理。
+/// `crosvm` 异常退出后的紧急清理：全程持有 `run/.teardown.lock` 防止守护进程与看门狗并发拆网；关机中只做必要清理；
+/// 停止流程未完成（`run/stopping` 残留且进程已不在）时补全清理；否则停止分流、撤销网络、清理运行状态并记 ERROR"异常退出"。
 pub(crate) fn emergency_teardown(env: &Env, why: &str) {
     let run = env.run_dir();
+    let _lock = PathLock::acquire(
+        env,
+        run.join(".teardown.lock"),
+        LockWait {
+            max_iters: 120,
+            sleep_ms: 250,
+            check_pid: true,
+        },
+    );
     if sys::shutting_down(env) {
         teardown_on_shutdown(env);
         return;
@@ -546,13 +603,21 @@ pub(crate) fn emergency_teardown(env: &Env, why: &str) {
         finish_stop(env);
         return;
     }
+    let alive = xr_vm_alive(env);
+    let has_runtime = run.join("crosvm.pid").is_file()
+        || run.join("state").is_file()
+        || run.join("net.gw").is_file();
+    if !alive && !has_runtime {
+        return;
+    }
+    let key = teardown_key(why);
     let last = fs::read_to_string(run.join("teardown.last")).unwrap_or_default();
-    if last.trim() != why {
-        fsx::write_logged(env, run.join("teardown.last"), format!("{why}\n"));
+    if last.trim() != key {
+        fsx::write_logged(env, run.join("teardown.last"), format!("{key}\n"));
         log::err(env, "daemon", &format!("异常退出：{why}"));
         diag::snap(env, &format!("异常：{why}"), 3);
     }
-    if xr_vm_alive(env) {
+    if alive {
         return;
     }
     crate::clash::stop_clash_mux(env);
@@ -560,7 +625,7 @@ pub(crate) fn emergency_teardown(env: &Env, why: &str) {
     fsx::remove_logged(env, run.join("state"));
     fsx::remove_logged(env, run.join("ready_at"));
     fsx::remove_logged(env, run.join("crosvm.pid"));
-    fsx::remove_logged(env, run.join("guest/guest/openclash.status"));
+    clear_guest_runtime_state(env);
     routes_emergency_down(env);
     sys::wakelock_off(env);
     notify_cancel(env);

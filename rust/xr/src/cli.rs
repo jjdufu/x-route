@@ -98,7 +98,18 @@ fn after_set(env: &Env, key: &str) -> Result<(), String> {
             debug_arm(env);
             announce_debug(env, &cfg);
         }
-        "XR_DEBUG_HOURS" => debug_arm(env),
+        "XR_DEBUG_HOURS" => {
+            debug_arm(env);
+            if cfg.debug_on() {
+                let hours = cfg.debug_hours();
+                let dur = if hours == 0 {
+                    "不自动关闭".to_owned()
+                } else {
+                    format!("{hours} 小时后自动关闭")
+                };
+                log::info(env, "debug", &format!("调试时长已更新（{dur}）"));
+            }
+        }
         "AUTOSTART" if cfg.autostart() => {
             if env.tripped_file().is_file() {
                 note_ok(env, "set_kv AUTOSTART=0", set_kv(env, "AUTOSTART", "0"));

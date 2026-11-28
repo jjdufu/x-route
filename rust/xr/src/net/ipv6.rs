@@ -123,8 +123,29 @@ pub(crate) fn v6_discover(ctx: &NetCtx<'_>, outs6: &[String]) -> Option<V6Uplink
     })
 }
 
-/// 关闭安卓的热点硬件卸载（`settings`、`ndc`、`setprop` 三处），避免卸载路径绕过邻居代理；失败只计数。
+/// 运行一条查询命令并取首尾去空白的标准输出；命令不存在或退出码非 0 时返回 `None`。
+fn read_cmd_trim(prog: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// 关闭安卓的热点硬件卸载（`settings`、`ndc`、`setprop` 三处），避免卸载路径绕过邻居代理或热点网桥；首次写入前保存原值以便恢复。
 pub(crate) fn v6_tether_offload_off(ctx: &NetCtx<'_>) {
+    let orig_file = ctx.env.run_dir().join("tether_offload.orig");
+    if !orig_file.is_file() {
+        let setting = read_cmd_trim("settings", &["get", "global", "tether_offload_disabled"])
+            .unwrap_or_default();
+        let prop = read_cmd_trim("getprop", &["persist.net.tethering.offload"]).unwrap_or_default();
+        fsx::write_logged(ctx.env, &orig_file, format!("{setting}\n{prop}\n"));
+    }
     for (prog, args) in [
         (
             "settings",
@@ -141,6 +162,39 @@ pub(crate) fn v6_tether_offload_off(ctx: &NetCtx<'_>) {
             .status();
         note_status(ctx.env, prog, status);
     }
+}
+
+/// 恢复此前被 [`v6_tether_offload_off`] 修改的热点硬件卸载开关与属性，并删除记录文件。
+pub(crate) fn v6_tether_offload_restore(ctx: &NetCtx<'_>) {
+    let orig_file = ctx.env.run_dir().join("tether_offload.orig");
+    let Ok(raw) = fs::read_to_string(&orig_file) else {
+        return;
+    };
+    let mut lines = raw.lines();
+    let setting = lines.next().unwrap_or("").trim();
+    let prop = lines.next().unwrap_or("").trim();
+    let setting_args: Vec<&str> = if setting.is_empty() || setting == "null" {
+        vec!["delete", "global", "tether_offload_disabled"]
+    } else {
+        vec!["put", "global", "tether_offload_disabled", setting]
+    };
+    let status = Command::new("settings")
+        .args(&setting_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    note_status(ctx.env, "settings", status);
+    if !prop.is_empty() {
+        let prop_status = Command::new("setprop")
+            .args(["persist.net.tethering.offload", prop])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        note_status(ctx.env, "setprop", prop_status);
+    }
+    fsx::remove_logged(ctx.env, &orig_file);
 }
 
 /// 写内核参数前把原值保存到 `orig_path`（只在第一次保存），以便撤销时恢复。
@@ -218,6 +272,9 @@ pub(crate) fn v6_proxy_remove(ctx: &NetCtx<'_>, reason: Option<&str>) {
     fsx::remove_logged(ctx.env, run.join("net.v6proxy"));
     fsx::remove_logged(ctx.env, run.join("net.v6vm"));
     fsx::remove_logged(ctx.env, run.join("net.v6pfx"));
+    if !run.join("net.hs_if").is_file() {
+        v6_tether_offload_restore(ctx);
+    }
 }
 
 /// 选定邻居代理用的上游接口与虚拟机地址：无可用前缀时记一次提示（`net.v6nopfx`）并撤销代理，

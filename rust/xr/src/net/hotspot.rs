@@ -11,8 +11,8 @@ use crate::env::{Env, HS_BR, HS_TAP, XR_IF, is_executable};
 use crate::log;
 use crate::log::{dlog, unix_now};
 use crate::net::common::{NetCtx, trigger_diag_snap_bg};
-use crate::net::ipv6::v6_tether_offload_off;
-use crate::net::vpn_routes::tether_ifaces;
+use crate::net::ipv6::{v6_tether_offload_off, v6_tether_offload_restore};
+use crate::net::vpn_routes::{is_p2p_iface, tether_ifaces};
 use crate::sys::exec::note_spawn;
 use crate::sys::{fsx, is_pid_running, proc_cmdline};
 
@@ -79,18 +79,54 @@ pub(crate) fn hs_master(env: &Env, iface: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 挑选要接管的热点接口：先看上次接管的接口，再看共享网络接口；要求存在、是 Wi-Fi（或设置了 `XR_HS_ANY`）且未处于 down。
-#[must_use]
-pub(crate) fn hs_pick(ctx: &NetCtx<'_>) -> Option<String> {
-    let mut cands = Vec::new();
-    if let Ok(prev) = fs::read_to_string(ctx.env.run_dir().join("net.hs_if")) {
-        for tok in prev.split_whitespace() {
-            cands.push(tok.to_owned());
+/// 通过 `iw dev <iface> info` 判断无线接口明确不是 AP 模式（如 `P2P-client`/`P2P-GO`/`managed`）时返回 true；`iw` 不可用或未返回类型时返回 false。
+fn hs_iw_is_non_ap(ctx: &NetCtx<'_>, iface: &str) -> bool {
+    let iw_bin = ctx.env.sysbin_cmd("iw");
+    if !is_executable(&iw_bin) {
+        return false;
+    }
+    let Ok(out) = Command::new(&iw_bin)
+        .args(["dev", iface, "info"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("type")
+            && let Some(kind) = parts.next()
+        {
+            return !matches!(kind, "AP" | "AP/VLAN");
         }
     }
-    cands.extend(tether_ifaces(ctx));
-    for iface in cands {
-        if iface.is_empty() || iface == XR_IF || iface == HS_TAP || iface == HS_BR {
+    false
+}
+
+/// 收集可接管的热点候选接口（按优先级去重）：先上次接管的接口，再共享网络接口；排除 `p2p*`/`aware*`、非 Wi-Fi（除非 `XR_HS_ANY`）、down 与非 AP 无线接口。
+#[must_use]
+pub(crate) fn hs_candidates(ctx: &NetCtx<'_>) -> Vec<String> {
+    let mut raw = Vec::new();
+    if let Ok(prev) = fs::read_to_string(ctx.env.run_dir().join("net.hs_if")) {
+        for tok in prev.split_whitespace() {
+            raw.push(tok.to_owned());
+        }
+    }
+    raw.extend(tether_ifaces(ctx));
+    let mut picked = Vec::new();
+    for iface in raw {
+        if iface.is_empty()
+            || iface == XR_IF
+            || iface == HS_TAP
+            || iface == HS_BR
+            || is_p2p_iface(&iface)
+            || picked.contains(&iface)
+        {
             continue;
         }
         let dir = ctx.env.sysnet.join(&iface);
@@ -105,9 +141,12 @@ pub(crate) fn hs_pick(ctx: &NetCtx<'_>) -> Option<String> {
         if oper.trim() == "down" {
             continue;
         }
-        return Some(iface);
+        if is_wifi && !ctx.env.hs_any && hs_iw_is_non_ap(ctx, &iface) {
+            continue;
+        }
+        picked.push(iface);
     }
-    None
+    picked
 }
 
 /// 客机已上报支持热点桥接（`guest/guest/hotspot` 存在）时返回 true。
@@ -332,6 +371,22 @@ fn hs_probe(ctx: &NetCtx<'_>, iface: &str) -> Option<HsPlan> {
     })
 }
 
+/// 将本次桥接失败的签名（`<接口> <安卓CIDR> <目标网关>`）记录到 `run/net.hs_fail`，避免同参数下重复重试。
+fn hs_record_fail(ctx: &NetCtx<'_>, iface: &str, plan: &HsPlan) {
+    let fail_path = ctx.env.run_dir().join("net.hs_fail");
+    let sig = format!("{iface} {} {}", plan.cidr, plan.gw);
+    let existing = fs::read_to_string(&fail_path).unwrap_or_default();
+    if existing.lines().any(|line| line.trim() == sig.trim()) {
+        return;
+    }
+    let next = if existing.is_empty() {
+        format!("{sig}\n")
+    } else {
+        format!("{}\n{sig}\n", existing.trim_end_matches('\n'))
+    };
+    fsx::write_logged(ctx.env, fail_path, next);
+}
+
 /// 通知客机接管热点网段；15 秒内未确认时记 ERROR、写 `run/net.hs_fail` 并返回 false。
 fn hs_guest_on(ctx: &NetCtx<'_>, iface: &str, plan: &HsPlan) -> bool {
     let cmd = format!("on {} {} {}", plan.gw, plan.alias, plan.clients);
@@ -350,23 +405,16 @@ fn hs_guest_on(ctx: &NetCtx<'_>, iface: &str, plan: &HsPlan) -> bool {
             resp.trim()
         ),
     );
-    fsx::write_logged(
-        ctx.env,
-        run.join("net.hs_fail"),
-        format!("{iface} {} {}\n", plan.cidr, plan.gw),
-    );
+    hs_record_fail(ctx, iface, plan);
     false
 }
 
-/// 确保网桥存在并设置参数、`sysctl` 后启用，把 `xr1` 挂上；网桥建不出来时记 ERROR、通知客机关闭并返回 false。
+/// 确保网桥存在并设置参数、`sysctl` 后启用，把 `xr1` 挂上；网桥建不出来时记 ERROR 并返回 false。
 fn hs_make_bridge(ctx: &NetCtx<'_>) -> bool {
     if !ctx.ip(&["link", "show", HS_BR]).success()
         && !ctx.ip(&["link", "add", HS_BR, "type", "bridge"]).success()
     {
         log::err(ctx.env, "hotspot", "创建网桥失败");
-        if !hs_guest_cmd(ctx.env, "off", 5) {
-            dlog(ctx.env, ctx.cfg, "hotspot", "客机 5 秒内未确认关闭热点");
-        }
         return false;
     }
     ctx.ip_run(&[
@@ -437,19 +485,25 @@ fn hs_bridge_done(ctx: &NetCtx<'_>, iface: &str, plan: &HsPlan) {
     trigger_diag_snap_bg(ctx.env, ctx.cfg, &format!("热点桥接 {iface}"));
 }
 
-/// 把热点接口 `iface` 桥接进虚拟机：读取安卓分配的地址、建网桥、交给客机接管 DHCP，成功后写 `run/net.hs_*` 并返回 true。
+/// 把热点接口 `iface` 桥接进虚拟机：先读取地址并在宿主侧建桥入桥，再通知客机接管 DHCP，成功后写 `run/net.hs_*` 并返回 true。
 ///
-/// 任一步失败时记 ERROR、写 `run/net.hs_fail` 并回退，返回 false。
+/// 任一步失败时记 ERROR、持久化 `run/net.hs_fail` 并清理宿主机网桥，返回 false。
 pub(crate) fn hs_bridge(ctx: &NetCtx<'_>, iface: &str) -> bool {
     let Some(plan) = hs_probe(ctx, iface) else {
         return false;
     };
-    if !hs_guest_on(ctx, iface, &plan) || !hs_make_bridge(ctx) {
+    if !hs_make_bridge(ctx) {
+        hs_record_fail(ctx, iface, &plan);
         return false;
     }
     if !ctx.ip(&["link", "set", iface, "master", HS_BR]).success() {
         log::err(ctx.env, "hotspot", &format!("{iface} 无法加入网桥"));
-        hs_unbridge(ctx);
+        hs_detach(ctx, "");
+        hs_record_fail(ctx, iface, &plan);
+        return false;
+    }
+    if !hs_guest_on(ctx, iface, &plan) {
+        hs_detach(ctx, iface);
         return false;
     }
     hs_bridge_done(ctx, iface, &plan);
@@ -537,19 +591,22 @@ pub(crate) fn hs_unbridge(ctx: &NetCtx<'_>) {
     }
     hs_arp_announce(ctx, &iface, &cidr);
     hs_clear_state(ctx);
+    if !run.join("net.v6proxy").is_file() {
+        v6_tether_offload_restore(ctx);
+    }
     if !iface.is_empty() {
         log::info(ctx.env, "hotspot", &format!("热点 {iface} 已交还安卓"));
+        trigger_diag_snap_bg(ctx.env, ctx.cfg, &format!("热点拆桥 {iface}"));
     }
-    trigger_diag_snap_bg(ctx.env, ctx.cfg, &format!("热点拆桥 {iface}"));
 }
 
-/// 当前应接管的热点接口：选项开启且条件满足时由 `hs_pick` 选出；客机不支持热点时只首次记一次 INFO，返回 `None`。
-fn hs_target(ctx: &NetCtx<'_>) -> Option<String> {
+/// 当前可接管的热点候选接口列表：选项开启且条件满足时由 [`hs_candidates`] 选出；客机不支持热点时只首次记一次 INFO 并返回空列表。
+fn hs_targets(ctx: &NetCtx<'_>) -> Vec<String> {
     if !hs_want(ctx) {
-        return None;
+        return Vec::new();
     }
     if hs_guest_ok(ctx.env) {
-        return hs_pick(ctx);
+        return hs_candidates(ctx);
     }
     let old_mark = ctx.env.run_dir().join("net.hs_old");
     if !old_mark.is_file() {
@@ -561,7 +618,7 @@ fn hs_target(ctx: &NetCtx<'_>) -> Option<String> {
         fsx::touch_logged(ctx.env, old_mark);
     }
     // 客体不支持且已提示过一次：不重复记日志
-    None
+    Vec::new()
 }
 
 /// 不再需要接管时：已接管或网桥仍在则记调试日志并拆桥。
@@ -603,10 +660,65 @@ fn hs_reassert(ctx: &NetCtx<'_>, want_if: &str, cidr: &str, gw: &str) {
     }
 }
 
-/// 热点对账：按当前条件决定应接管的接口，与已接管的不同时先撤销再桥接，必要时记日志。
+/// 当前已接管热点的状态记录。
+struct HsCurrent {
+    /// 已桥接的热点接口名，未接管时为空串。
+    iface: String,
+    /// 已记录的安卓原网段。
+    cidr: String,
+    /// 已记录的有效网关地址。
+    gw: String,
+}
+
+/// 尝试对单个候选接口 `want_if` 执行对账或桥接；已就绪或桥接成功返回 true，跳过或失败返回 false（交由调用方尝试下一个候选）。
+fn hs_try_candidate(ctx: &NetCtx<'_>, want_if: &str, cur: &HsCurrent, fail_text: &str) -> bool {
+    let mut cidr = first_addr(&ctx.ip(&["-4", "-o", "addr", "show", "dev", want_if]).stdout);
+    if cidr.is_empty() && want_if == cur.iface {
+        cidr.clone_from(&cur.cidr);
+    }
+    let gw = hs_gw_cidr(ctx, want_if, &cidr);
+    if want_if == cur.iface
+        && hs_master(ctx.env, want_if) == HS_BR
+        && hs_master(ctx.env, HS_TAP) == HS_BR
+        && cidr == cur.cidr
+        && gw == cur.gw
+    {
+        hs_reassert(ctx, want_if, &cidr, &gw);
+        return true;
+    }
+
+    let fail_sig = format!("{want_if} {cidr} {gw}");
+    if fail_text.lines().any(|line| line.trim() == fail_sig.trim()) {
+        return false;
+    }
+    if !cur.iface.is_empty() {
+        dlog(
+            ctx.env,
+            ctx.cfg,
+            "hotspot",
+            &format!(
+                "重新桥接：{}({} -> {}) -> {want_if}({cidr} -> {gw})",
+                cur.iface, cur.cidr, cur.gw
+            ),
+        );
+        hs_unbridge(ctx);
+    }
+    if hs_bridge(ctx, want_if) {
+        return true;
+    }
+    dlog(
+        ctx.env,
+        ctx.cfg,
+        "hotspot",
+        &format!("{want_if} 本次未桥接"),
+    );
+    false
+}
+
+/// 热点对账：按当前条件依次尝试候选接口，与已接管的不同时先撤销再桥接，某候选失败时记入退避并继续尝试其余候选。
 pub(crate) fn hs_sync(ctx: &NetCtx<'_>) {
     let run = ctx.env.run_dir();
-    let want = hs_target(ctx);
+    let cands = hs_targets(ctx);
     let read = |name: &str| {
         fs::read_to_string(run.join(name))
             .unwrap_or_default()
@@ -614,54 +726,22 @@ pub(crate) fn hs_sync(ctx: &NetCtx<'_>) {
             .to_owned()
     };
     let have = read("net.hs_if");
-    let Some(want_if) = want else {
+    if cands.is_empty() {
         hs_release(ctx, &have);
         return;
-    };
-
-    let mut cidr = first_addr(
-        &ctx.ip(&["-4", "-o", "addr", "show", "dev", &want_if])
-            .stdout,
-    );
+    }
     let hc = read("net.hs_cidr");
     let hg = read("net.hs_gw");
-    if cidr.is_empty() && want_if == have {
-        cidr.clone_from(&hc);
-    }
-    let gw = hs_gw_cidr(ctx, &want_if, &cidr);
-    let hg_eff = if hg.is_empty() { &hc } else { &hg };
-    if want_if == have
-        && hs_master(ctx.env, &want_if) == HS_BR
-        && hs_master(ctx.env, HS_TAP) == HS_BR
-        && cidr == hc
-        && gw == *hg_eff
-    {
-        hs_reassert(ctx, &want_if, &cidr, &gw);
-        return;
-    }
-
-    let fail_sig = format!("{want_if} {cidr} {gw}");
-    if fs::read_to_string(run.join("net.hs_fail")).is_ok_and(|text| text.trim() == fail_sig.trim())
-    {
-        return;
-    }
-    if !have.is_empty() {
-        dlog(
-            ctx.env,
-            ctx.cfg,
-            "hotspot",
-            &format!("重新桥接：{have}({hc} -> {hg_eff}) -> {want_if}({cidr} -> {gw})"),
-        );
-        hs_unbridge(ctx);
-    }
-    if !hs_bridge(ctx, &want_if) {
-        // 失败原因已由 hs_bridge 写入 module.log；下次 sync 会重新尝试
-        dlog(
-            ctx.env,
-            ctx.cfg,
-            "hotspot",
-            &format!("{want_if} 本次未桥接"),
-        );
+    let cur = HsCurrent {
+        iface: have,
+        gw: if hg.is_empty() { hc.clone() } else { hg },
+        cidr: hc,
+    };
+    let fail_text = fs::read_to_string(run.join("net.hs_fail")).unwrap_or_default();
+    for want_if in &cands {
+        if hs_try_candidate(ctx, want_if, &cur, &fail_text) {
+            return;
+        }
     }
 }
 

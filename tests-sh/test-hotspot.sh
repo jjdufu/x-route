@@ -89,4 +89,58 @@ chk 'okcidr 10.233.0.1/24 && okcidr 192.168.43.1/30 && ! okcidr 10.233.0.1/31 &&
 chk '[ "$(net_of 10.233.0.1 24)" = 10.233.0.0/24 ]'
 
 rst
+
+# 6. Wi-Fi Direct (p2p0) 排在 wlan1 前面时必须被排除，不得饿死真实热点 wlan1
+$XR internal set-kv XR_HOTSPOT_BRIDGE 1 >/dev/null
+$XR internal set-kv XR_HOTSPOT_SUBNET "" >/dev/null
+unbridged
+mkdir -p "$T/sysnet/p2p0/wireless"
+echo up > "$T/sysnet/p2p0/operstate"
+printf '%s\n' "192.168.43.0/24 dev p2p0 proto static scope link" "192.168.43.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
+echo "29: p2p0    inet 192.168.43.115/24 brd 192.168.43.255 scope global p2p0" > "$MOCK/addr.p2p0"
+$NET sync; bridged
+chk '[ "$(cat "$RUN/net.hs_if")" = wlan1 ]'
+chk '! grep -q "p2p0 无法加入网桥" "$LOG"'
+
+# 7. iw 明确报告非 AP 类型（如 P2P-client）时跳过，选择真实 AP（wlan2）
+$XR internal set-kv XR_HOTSPOT_BRIDGE 0 >/dev/null; $NET sync; unbridged
+$XR internal set-kv XR_HOTSPOT_BRIDGE 1 >/dev/null
+mkdir -p "$T/sysnet/wlan2/wireless" "$T/sb_iw"
+echo up > "$T/sysnet/wlan2/operstate"
+cp -a "$ROOT/tests-sh/mock/net/." "$T/sb_iw/"
+cat > "$T/sb_iw/iw" <<'EOIW'
+#!/bin/sh
+case "$*" in
+  "dev wlan1 info") printf '\tInterface wlan1\n\ttype P2P-client\n' ;;
+  "dev wlan2 info") printf '\tInterface wlan2\n\ttype AP\n' ;;
+esac
+EOIW
+chmod +x "$T/sb_iw/iw"
+printf '%s\n' "192.168.43.0/24 dev wlan1 proto static scope link" "192.168.44.0/24 dev wlan2 proto static scope link" > "$MOCK/lnroutes"
+echo "31: wlan2    inet 192.168.44.1/24 brd 192.168.44.255 scope global wlan2" > "$MOCK/addr.wlan2"
+XR_SYSBIN="$T/sb_iw" $NET sync
+chk '[ "$(cat "$RUN/net.hs_if")" = wlan2 ] && [ "$(cat "$RUN/net.hs_gw")" = 192.168.44.1/24 ]'
+
+# 8. 某候选接口入桥失败：不触碰客机、写 net.hs_fail 防止下次重复报错，并自动回退到可用候选接口
+$XR internal set-kv XR_HOTSPOT_BRIDGE 0 >/dev/null; $NET sync
+rm -rf "$T/sysnet/wlan2/master" "$T/sysnet/xr1/master" "$T/sysnet/xrbr1"
+$XR internal set-kv XR_HOTSPOT_BRIDGE 1 >/dev/null
+mkdir -p "$T/sb_fail"; cp -a "$ROOT/tests-sh/mock/net/." "$T/sb_fail/"
+printf '#!/bin/sh\ncase "$*" in "link set wlan1 master xrbr1") echo "Operation not supported" >&2; exit 2 ;; *) exec "%s/ip" "$@" ;; esac\n' "$ROOT/tests-sh/mock/net" > "$T/sb_fail/ip"
+chmod +x "$T/sb_fail/ip"
+echo "192.168.43.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
+: > "$LOG"
+c_before="$(cat "$RUN/guest/host/hotspot.cmd")"
+XR_SYSBIN="$T/sb_fail" $NET sync
+chk '[ "$(cat "$RUN/guest/host/hotspot.cmd")" = "$c_before" ]'
+chk 'grep -q "^wlan1 192.168.43.1/24 192.168.43.1/24$" "$RUN/net.hs_fail"'
+chk '[ "$(grep -c "wlan1 无法加入网桥" "$LOG")" = 1 ]'
+# 再次 sync：命中 net.hs_fail 退避，不重复刷错
+XR_SYSBIN="$T/sb_fail" $NET sync
+chk '[ "$(grep -c "wlan1 无法加入网桥" "$LOG")" = 1 ]'
+# 同时出现可用候选 wlan2：跳过已失败的 wlan1 直接接管 wlan2
+printf '%s\n' "192.168.43.0/24 dev wlan1 proto static scope link" "192.168.44.0/24 dev wlan2 proto static scope link" > "$MOCK/lnroutes"
+XR_SYSBIN="$T/sb_fail" $NET sync
+chk '[ "$(cat "$RUN/net.hs_if")" = wlan2 ] && [ ! -f "$RUN/net.hs_fail" ]'
+
 if [ "$fail" = 0 ]; then echo "test-hotspot OK"; else echo "test-hotspot FAILED"; exit 1; fi

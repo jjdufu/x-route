@@ -65,6 +65,12 @@ pub(crate) fn is_ip6_cidr(route: &str) -> bool {
     route.contains(':')
 }
 
+/// 接口属于 Wi-Fi Direct（`p2p*`）或 Wi-Fi Aware（`aware*`）对等直连网卡时返回 true，不作为热点接管或管理开放对象。
+#[must_use]
+pub(crate) fn is_p2p_iface(name: &str) -> bool {
+    name.starts_with("p2p") || name.starts_with("aware")
+}
+
 /// 共享网络（热点、USB 共享等）接口列表：`local_network` 表中出现的 `dev`，排除 `xr0`。
 #[must_use]
 pub(crate) fn tether_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {

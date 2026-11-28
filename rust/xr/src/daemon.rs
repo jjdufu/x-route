@@ -19,8 +19,9 @@ use signal_hook::flag;
 use crate::config::Config;
 use crate::daemon::keepalive::{
     NotifyMem, StaleAction, StaleGuard, cgroup_escape, cgroup_escape_tree, cgroup_path,
-    emergency_teardown, notify_cancel, notify_update, routes_emergency_down, stale_check,
-    vm_exit_reason, vm_guest_reset_pending, vm_stopping, xr_vm_alive,
+    clear_guest_runtime_state, emergency_teardown, notify_cancel, notify_update,
+    routes_emergency_down, stale_check, vm_exit_reason, vm_guest_reset_pending, vm_stopping,
+    xr_vm_alive,
 };
 use crate::env::Env;
 use crate::log;
@@ -73,13 +74,13 @@ fn handle_guest_reboot(env: &Env, reset_times: &mut Vec<u64>, notify: &mut Notif
         run.join("ready_at"),
         run.join("fuse_watch.pid"),
         run.join("share.mode"),
-        run.join("guest/guest/openclash.status"),
         run.join("last_error"),
         env.fuse_file(),
         env.boot_log(),
     ] {
         fsx::remove_logged(env, path);
     }
+    clear_guest_runtime_state(env);
     note_rc(env, "run_net_hook", run_net_hook(env, "down"));
     fsx::remove_logged(env, run.join("stopping"));
 
@@ -474,10 +475,12 @@ fn periodic(env: &Env, st: &mut DaemonState) {
 
     st.tick = st.tick.saturating_add(1);
     if st.tick.is_multiple_of(12) {
-        let cfg = Config::load(env);
-        let ctx = NetCtx::new(env, &cfg);
-        if acct_snapshot_if(&ctx, SnapPolicy::from_env(env), &mut st.snap, unix_now()) {
-            log::dlog_env(env, "daemon", "流量快照已落盘");
+        if vm::running(env) || env.run_dir().join("acct.sig").is_file() {
+            let cfg = Config::load(env);
+            let ctx = NetCtx::new(env, &cfg);
+            if acct_snapshot_if(&ctx, SnapPolicy::from_env(env), &mut st.snap, unix_now()) {
+                log::dlog_env(env, "daemon", "流量快照已落盘");
+            }
         }
         debug_expire(env);
     }

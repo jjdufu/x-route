@@ -596,6 +596,11 @@ pub(crate) fn snap(env: &Env, reason: &str, guest_wait_secs: u64) {
         note_failure(&FAILURES.log);
     }
     drop(lock);
+    fsx::write_logged(
+        env,
+        env.run_dir().join(".snap.ts"),
+        format!("{}\n", unix_now()),
+    );
     rotate_debug(env);
 }
 
@@ -619,7 +624,7 @@ pub(crate) fn snap_bg(env: &Env, reason: &str) {
     }
 }
 
-/// 与网络、热点、本模块和界面相关的 `logcat` 行（关键字过滤，最多最后 4000 行）。
+/// 与网络、热点、虚拟化、本模块和界面相关的 `logcat` 行（关键字过滤，最多最后 4000 行）。
 #[must_use]
 pub(crate) fn logcat() -> String {
     let out = sys_cmd_output(
@@ -639,6 +644,8 @@ pub(crate) fn logcat() -> String {
         "routeradvert",
         "connectivityservice",
         "wifiservice",
+        "crosvm",
+        "gunyah",
         "xrouter",
         "xrnotify",
         "chromium",
@@ -654,6 +661,37 @@ pub(crate) fn logcat() -> String {
         })
         .collect();
     let skip = filtered.len().saturating_sub(4000);
+    filtered.get(skip..).unwrap_or(&[]).join("\n")
+}
+
+/// 宿主机内核日志中与虚拟化、内存回收和本模块网卡相关的行（关键字过滤，最多最后 500 行）。
+#[must_use]
+pub(crate) fn host_dmesg() -> String {
+    let out = sys_cmd_output(Path::new("dmesg"), &[]);
+    let keywords = [
+        "gunyah",
+        "gh_",
+        "crosvm",
+        "kvm",
+        "virtio",
+        "oom",
+        "killed process",
+        "out of memory",
+        "xr0",
+        "xr1",
+        "xrbr1",
+        "panic",
+        "oops",
+        "call trace",
+    ];
+    let filtered: Vec<&str> = out
+        .lines()
+        .filter(|line| {
+            let low = line.to_ascii_lowercase();
+            keywords.iter().any(|key| low.contains(key))
+        })
+        .collect();
+    let skip = filtered.len().saturating_sub(500);
     filtered.get(skip..).unwrap_or(&[]).join("\n")
 }
 
@@ -765,7 +803,7 @@ fn copy_logs(env: &Env, raw_dir: &Path) {
     }
 }
 
-/// 诊断包额外内容：手机与客机快照、`logcat`、热点状态、去掉注释的配置、调试日志与通知器日志。
+/// 诊断包额外内容：手机与客机快照、`logcat`、宿主机 `dmesg`、热点状态、去掉注释的配置、调试日志与通知器日志。
 fn add_diag_extras(env: &Env, raw_dir: &Path) {
     fsx::write_logged(env, raw_dir.join("phone.txt"), phone(env));
     let guest = match guest(env, 15) {
@@ -773,6 +811,7 @@ fn add_diag_extras(env: &Env, raw_dir: &Path) {
     };
     fsx::write_logged(env, raw_dir.join("openwrt.txt"), guest);
     fsx::write_logged(env, raw_dir.join("logcat.txt"), logcat());
+    fsx::write_logged(env, raw_dir.join("dmesg.txt"), host_dmesg());
     fsx::write_logged(
         env,
         raw_dir.join("tethering.txt"),

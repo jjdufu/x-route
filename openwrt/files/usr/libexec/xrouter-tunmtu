@@ -39,9 +39,24 @@ tun_list() {
   for d in "${SYS}"/tun*; do [ -d "$d" ] && echo "${d##*/}"; done
 }
 
-calc() { # $1=DEV -> 隧道 MTU
+valid_mtu() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -ge 1280 ] && [ "$1" -le 1500 ]
+}
+
+ensure_cap() { # $1=DEV：首次见到该隧道时记下 OpenVPN 协商的初始 MTU 作为上限（不高于服务端推送的 tun-mtu）
+  [ -f "${ST}/$1.cap" ] && return 0
+  cur="$(cat "${SYS}/$1/mtu" 2>/dev/null)"
+  valid_mtu "$cur" && echo "$cur" > "${ST}/$1.cap"
+}
+
+calc() { # $1=DEV -> 隧道 MTU（不超过隧道协商上限，不低于 1280）
   up="$(upstream)"
   m=$(( up - $(overhead "$(cat "${ST}/$1.proto" 2>/dev/null)") ))
+  cap="$(cat "${ST}/$1.cap" 2>/dev/null)"
+  if valid_mtu "$cap" && [ "$m" -gt "$cap" ]; then
+    m="$cap"
+  fi
   [ "$m" -lt 1280 ] && m=1280
   echo "$m"
 }
@@ -56,6 +71,7 @@ nft_apply() {
       echo "  chain ${c% hook*} {"
       echo "    type filter ${c#* } priority mangle; policy accept;"
       for d in $(tun_list); do
+        ensure_cap "$d"
         m="$(calc "$d")"; m4=$(( m - 40 )); m6=$(( m - 60 ))
         for dir in oifname iifname; do
           [ "${c% hook*}" = output ] && [ "$dir" = iifname ] && continue
@@ -77,6 +93,7 @@ nft_apply() {
 
 apply() {
   for d in $(tun_list); do
+    ensure_cap "$d"
     m="$(calc "$d")"
     cur="$(cat "${SYS}/$d/mtu" 2>/dev/null)"
     if [ "$cur" != "$m" ]; then
@@ -84,9 +101,9 @@ apply() {
     fi
   done
   # 已消失的隧道：清掉记录
-  for p in "$ST"/*.proto; do
+  for p in "$ST"/*.proto "$ST"/*.cap; do
     [ -f "$p" ] || continue
-    d="${p##*/}"; d="${d%.proto}"
+    d="${p##*/}"; d="${d%.*}"
     [ -d "${SYS}/$d" ] || rm -f "$p"
   done
   nft_apply
@@ -94,10 +111,11 @@ apply() {
 
 case "$1" in
   proto)
-    case "$3" in udp4|udp6|tcp4|tcp6) echo "$3" > "${ST}/$2.proto" ;; *) rm -f "${ST}/$2.proto" ;; esac ;;
+    case "$3" in udp4|udp6|tcp4|tcp6) echo "$3" > "${ST}/$2.proto" ;; *) rm -f "${ST}/$2.proto" ;; esac
+    if [ -n "${4:-}" ] && valid_mtu "$4"; then echo "$4" > "${ST}/$2.cap"; fi ;;
   show)
-    for d in $(tun_list); do m="$(calc "$d")"; echo "$d $(cat "${SYS}/$d/mtu" 2>/dev/null) $(( m - 40 )) $(( m - 60 ))"; done ;;
+    for d in $(tun_list); do ensure_cap "$d"; m="$(calc "$d")"; echo "$d $(cat "${SYS}/$d/mtu" 2>/dev/null) $(( m - 40 )) $(( m - 60 ))"; done ;;
   ''|apply) apply ;;
-  *) echo "usage: xrouter-tunmtu [apply]|proto DEV udp4|udp6|tcp4|tcp6|show"; exit 2 ;;
+  *) echo "usage: xrouter-tunmtu [apply]|proto DEV udp4|udp6|tcp4|tcp6 [CAP_MTU]|show"; exit 2 ;;
 esac
 exit 0

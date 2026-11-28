@@ -247,6 +247,7 @@ fn diag_export_contents() -> Result<(), Failure> {
             "console.prev.log",
             "debug.log",
             "debug.log.1",
+            "dmesg.txt",
             "logcat.txt",
             "module.log",
             "module.log.1",

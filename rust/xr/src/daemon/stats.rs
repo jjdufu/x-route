@@ -148,10 +148,13 @@ fn pair_json(up: u64, down: u64) -> Value {
     json!({ "up": up, "down": down })
 }
 
-/// 按请求生成回复：`rate` 返回速率与累计总量；计数链不在时 `counting` 为 false；其他请求为 `unknown`。
+/// 按请求生成回复：`rate` 返回速率与累计总量；服务未运行或计数链不在时 `counting` 为 false；其他请求为 `unknown`。
 fn reply_for(env: &Env, request: &str, origin: Instant, state: &mut RateState) -> Value {
     if request != "rate" {
         return json!({ "ok": false, "error": "unknown" });
+    }
+    if !crate::vm::running(env) && !env.run_dir().join("acct.sig").is_file() {
+        return json!({ "ok": true, "counting": false, "rate": null, "total": null });
     }
     let cfg = Config::load(env);
     let ctx = NetCtx::new(env, &cfg);

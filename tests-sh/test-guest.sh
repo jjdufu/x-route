@@ -316,5 +316,21 @@ chk 'grep -qx "set firewall\.vpn\.input=.ACCEPT." "$ROOT/openwrt/files/etc/uci-d
 chk '! grep -q "firewall\.vpn\.network" "$ROOT/openwrt/files/etc/uci-defaults/10-xrouter" && grep -q "delete firewall\.vpn\.network" "$ROOT/openwrt/files/etc/init.d/xrouter-net"'
 chk 'grep -q "rebind_protection=.0." "$ROOT/openwrt/files/etc/uci-defaults/10-xrouter" && grep -q "rebind_protection=.0." "$ROOT/openwrt/files/etc/init.d/xrouter-net"'
 chk 'grep -q "filter_aaaa=.1." "$ROOT/openwrt/files/etc/uci-defaults/20-xrouter-ipv6" && grep -q "filter_aaaa=" "$ROOT/openwrt/files/usr/libexec/xrouter-ipv6"'
+chk '! grep -q "echo \"fast-io\"" "$VPN_INIT"'
+chk 'grep -q "^net.core.somaxconn=4096$" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -q "^net.ipv4.tcp_max_syn_backlog=4096$" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
+
+# 12. xrouter-tunmtu 上限封顶：服务端推送 tun-mtu=1400 时，Wi-Fi(1500) 下不得抬高到 1432；切 5G(1410) 降至 1342，切回 Wi-Fi 恢复到 1400
+rm -rf "$T/sys/tun0" "$T/sys/tun1" "$T/tun"
+mkdir -p "$T/sys/tun0" "$T/tun"
+echo 1400 > "$T/sys/tun0/mtu"
+echo 1500 > "$T/ctl/host/mtu"
+$TM proto tun0 udp4 1400; $TM apply
+chk '[ "$(cat "$T/sys/tun0/mtu")" = 1400 ] && [ "$($TM show)" = "tun0 1400 1360 1340" ]'
+echo 1410 > "$T/ctl/host/mtu"; $TM apply
+chk '[ "$(cat "$T/sys/tun0/mtu")" = 1342 ] && [ "$($TM show)" = "tun0 1342 1302 1282" ]'
+echo 1500 > "$T/ctl/host/mtu"; $TM apply
+chk '[ "$(cat "$T/sys/tun0/mtu")" = 1400 ] && [ "$($TM show)" = "tun0 1400 1360 1340" ]'
+rm -rf "$T/sys/tun0"; $TM apply
+chk '[ ! -f "$T/tun/tun0.cap" ] && [ ! -f "$T/tun/tun0.proto" ]'
 
 if [ "$fail" = 0 ]; then echo "test-guest OK"; else echo "test-guest FAILED"; exit 1; fi

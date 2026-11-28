@@ -13,7 +13,7 @@ p="${p}${fam}"
 mkdir -p /tmp/xrouter-tun
 n="${XR_PROFILE:-${config:-}}"; n="${n##*/}"; n="${n%.conf}"; n="${n%.ovpn}"; n="${n#xr_}"
 [ -n "$n" ] && echo "$n" > "/tmp/xrouter-tun/${dev}.name"
-/usr/libexec/xrouter-tunmtu proto "$dev" "$p"
+/usr/libexec/xrouter-tunmtu proto "$dev" "$p" "${tun_mtu:-}"
 /usr/libexec/xrouter-tunmtu apply
 /usr/libexec/xrouter-vpnstat
 if [ ! -d /var/run/xrouter ]; then

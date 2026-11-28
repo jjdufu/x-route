@@ -928,12 +928,12 @@ pub(crate) fn stop_exec(env: &Env, in_watch: bool) -> i32 {
         run.join("ready_at"),
         run.join("fuse_watch.pid"),
         run.join("share.mode"),
-        run.join("guest/guest/openclash.status"),
         env.fuse_file(),
         env.boot_log(),
     ] {
         fsx::remove_logged(env, path);
     }
+    crate::daemon::keepalive::clear_guest_runtime_state(env);
     note_rc(env, "run_net_hook", run_net_hook(env, "down"));
     wakelock_off(env);
     fsx::remove_logged(env, run.join("stopping"));

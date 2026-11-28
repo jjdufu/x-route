@@ -293,5 +293,10 @@ chk '[ "$(cat "$RUN/net.gw")" = v6 ] && ! grep -qx -- "-j XR_OUT6" "$MOCK/hook6.
 # 切回旁路模式：撤掉 XR_DNS、4802 Fake-IP 规则、端口 53 SNAT 与 ! --syn tcp-reset
 : > "$MOCK/calls"; set_kv XR_MODE bypass; $NET sync
 chk 'grep -q "^ip rule del pref 4802$" "$MOCK/calls" && [ ! -f "$MOCK/dns_hook" ] && ! grep -q -- "--dport 53" "$MOCK/XR_NAT" && ! grep -q -- "tcp-reset" "$FWD"'
+# Wi-Fi Direct (p2p0) 不得出现在管理暴露接口中，也不得获放行访问 xr0
+set_kv XR_EXPOSE lan
+printf '%s\n' "192.168.43.0/24 dev p2p0 proto static scope link" "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
+$NET sync
+chk '[ "$(cat "$RUN/net.expose_if")" = "wlan1 " ] && ! grep -q -- "-i p2p0 -o xr0 -d" "$FWD"'
 $NET down
 if [ "$fail" = 0 ]; then echo "test-net OK"; else echo "test-net FAILED"; exit 1; fi

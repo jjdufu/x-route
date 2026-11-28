@@ -151,3 +151,32 @@ fn acct_lan_and_status_json() -> Result<(), Failure> {
     ensure(json.contains("\"mode\":\"down\""), "状态为 down")?;
     ensure(json.contains("\"hotspot\":\"wlan1\""), "报出热点接口")
 }
+
+/// `rule_has` 不依赖 `ip -4 rule` 输出字段顺序，正确匹配 `pref 4802` Fake-IP 规则。
+///
+/// # Errors
+///
+/// 任一匹配结果与预期不符时返回 [`Failure`]。
+#[test]
+fn rule_has_matches_fakeip_regardless_of_field_order() -> Result<(), Failure> {
+    let real_iproute = "0:\tfrom all lookup local\n4802:\tfrom all to 198.18.0.0/15 iif lo lookup 233 \n19100:\tfrom all lookup 233\n";
+    let needles = ["iif lo", "to 198.18.0.0/15", "lookup 233"];
+    ensure(
+        net::rule_has(real_iproute, "4802", &needles),
+        "匹配 iproute2 规范顺序（to 在 iif lo 前）",
+    )?;
+    let reversed = "4802:\tfrom all iif lo to 198.18.0.0/15 lookup 233\n";
+    ensure(
+        net::rule_has(reversed, "4802", &needles),
+        "同时兼容添加顺序",
+    )?;
+    let missing_iif = "4802:\tfrom all to 198.18.0.0/15 lookup 233\n";
+    ensure(
+        !net::rule_has(missing_iif, "4802", &needles),
+        "缺少 iif lo 时不得误判为已存在",
+    )?;
+    ensure(
+        !net::rule_has(real_iproute, "4801", &needles),
+        "优先级不同时不得误匹配",
+    )
+}
