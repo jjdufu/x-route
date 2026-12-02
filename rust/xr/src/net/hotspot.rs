@@ -164,9 +164,12 @@ pub(crate) fn hs_want(ctx: &NetCtx<'_>) -> bool {
         && ctx.env.sysnet.join(HS_TAP).is_dir()
 }
 
-/// 向客机下发热点命令（写 `guest/host/hotspot.cmd`），在 `timeout_sec` 秒内等到客机回写同样的前两个词时返回 true。
+/// 向客机下发热点命令（写 `guest/host/hotspot.cmd`），在 `timeout_sec` 秒内等到客机回写同样的前两个词时返回 true；虚拟机已退出时立即返回 false。
 #[must_use]
 pub(crate) fn hs_guest_cmd(env: &Env, cmd: &str, timeout_sec: u64) -> bool {
+    if !vm_alive(env) {
+        return false;
+    }
     let host_dir = env.run_dir().join("guest/host");
     fsx::mkdirs_logged(env, &host_dir);
     let ts = unix_now();
@@ -182,6 +185,9 @@ pub(crate) fn hs_guest_cmd(env: &Env, cmd: &str, timeout_sec: u64) -> bool {
     for _ in 0..timeout_sec {
         if fs::read_to_string(&guest_file).is_ok_and(|text| text.trim() == expect) {
             return true;
+        }
+        if !vm_alive(env) {
+            return false;
         }
         thread::sleep(Duration::from_secs(1));
     }
@@ -387,11 +393,20 @@ fn hs_record_fail(ctx: &NetCtx<'_>, iface: &str, plan: &HsPlan) {
     fsx::write_logged(ctx.env, fail_path, next);
 }
 
-/// 通知客机接管热点网段；15 秒内未确认时记 ERROR、写 `run/net.hs_fail` 并返回 false。
+/// 通知客机接管热点网段；虚拟机已退出时静默取消；15 秒内未确认时记 ERROR、写 `run/net.hs_fail` 并返回 false。
 fn hs_guest_on(ctx: &NetCtx<'_>, iface: &str, plan: &HsPlan) -> bool {
     let cmd = format!("on {} {} {}", plan.gw, plan.alias, plan.clients);
     if hs_guest_cmd(ctx.env, &cmd, 15) {
         return true;
+    }
+    if !vm_alive(ctx.env) {
+        dlog(
+            ctx.env,
+            ctx.cfg,
+            "hotspot",
+            &format!("虚拟机已退出，取消桥接 {iface}"),
+        );
+        return false;
     }
     let run = ctx.env.run_dir();
     let resp =

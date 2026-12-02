@@ -410,7 +410,7 @@ pub(crate) fn valid_profile_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// 导入前检查：路径须在内部存储下且不含 `..`、文件存在、大小在 8 字节到 256 KiB 之间、内容只含可见 `ASCII` 与空白。
+/// 导入前检查：路径须在内部存储下且不含 `..`、文件存在、大小在 8 字节到 256 KiB 之间、内容为合法 `UTF-8` 文本且不含控制字符。
 ///
 /// # Errors
 ///
@@ -432,16 +432,21 @@ fn import_source(env: &Env, path_arg: &str) -> Result<PathBuf, &'static str> {
     let Ok(bytes) = fs::read(&src) else {
         return Err("{\"ok\":false,\"error\":\"文件不存在\"}");
     };
-    if bytes
-        .iter()
-        .any(|&byte| !byte.is_ascii_graphic() && !byte.is_ascii_whitespace())
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err("{\"ok\":false,\"error\":\"不是文本配置\"}");
+    };
+    let clean = text.trim_start_matches('\u{feff}');
+    if clean.trim().is_empty()
+        || clean
+            .chars()
+            .any(|ch| ch.is_control() && !ch.is_ascii_whitespace())
     {
         return Err("{\"ok\":false,\"error\":\"不是文本配置\"}");
     }
     Ok(src)
 }
 
-/// 导入配置的编号：已有同名（`.name` 与 `bn` 相同）配置时沿用其编号，否则由名字生成编号并在重名时追加 `_2`、`_3`…。
+/// 导入配置的编号：已有同名（`.name` 与 `bn` 相同）配置时沿用其编号，否则由名字生成编号并在重名时追加 `_2`、`3`…。
 fn import_id(vpn_dir: &Path, bn: &str) -> String {
     if let Ok(rd) = fs::read_dir(vpn_dir) {
         for ent in rd.flatten() {
@@ -482,13 +487,18 @@ struct ImportTarget<'tgt> {
     bn: &'tgt str,
 }
 
-/// 写入导入的配置（`.ovpn` 权限 600、`.name`、`.enabled`）并同步旧版镜像；`enable_flag` 为 `0` 时保留原启用状态，否则启用。
+/// 写入导入的配置（去 `UTF-8` `BOM`、`.ovpn` 权限 600、`.name`、`.enabled`）并同步旧版镜像；`enable_flag` 为 `0` 时保留原启用状态，否则启用。
 ///
 /// 返回是否启用。
 fn import_write(env: &Env, src: &Path, tgt: ImportTarget<'_>, enable_flag: &str) -> bool {
     let ImportTarget { vpn_dir, id, bn } = tgt;
     let dst_ovpn = vpn_dir.join(format!("{id}.ovpn"));
-    fsx::copy_logged(env, src, &dst_ovpn);
+    if let Ok(raw) = fs::read(src) {
+        let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        fsx::write_logged(env, &dst_ovpn, stripped);
+    } else {
+        fsx::copy_logged(env, src, &dst_ovpn);
+    }
     #[cfg(unix)]
     {
         fsx::chmod_logged(env, &dst_ovpn, 0o600);
@@ -509,6 +519,17 @@ fn import_write(env: &Env, src: &Path, tgt: ImportTarget<'_>, enable_flag: &str)
     en
 }
 
+/// 手机侧配置变更后把 `config/vpn/` 同步到 `guest/host/vpn/` 并触发 `openvpn.cmd`，使 `LuCI` 立即看到变更。
+pub(crate) fn push_host_vpn(env: &Env) {
+    let Some(any) = vpn_sync_host(env) else {
+        dlog_env(env, "vpn", "同步客机配置：配置目录不存在");
+        return;
+    };
+    let host = env.run_dir().join("guest/host");
+    let act = if any { "enable" } else { "disable" };
+    fsx::write_logged(env, host.join("openvpn.cmd"), vpn_next_cmd(env, act));
+}
+
 /// `xr vpn-import <路径> [0|1]`：从内部存储导入一个 `OpenVPN` 文本配置（同名覆盖），按参数或原状态决定是否启用，运行中时同步给客机。
 ///
 /// 返回（退出码, JSON 结果）；路径不在内部存储下、文件不存在、大小不在 8 字节到 256 KiB 之间或不是文本时返回 1。
@@ -519,6 +540,8 @@ pub(crate) fn vpn_import(env: &Env, path_arg: &str, enable_flag: &str) -> (i32, 
         Err(msg) => return (1, msg.to_owned()),
     };
 
+    crate::cli::uci_sync::pull_guest_vpn(env);
+    let _guard = crate::cli::uci_sync::acquire_lock(env);
     vpn_migrate_legacy(env);
     let vpn_dir = env.vpn_dir();
     fsx::mkdirs_logged(env, env.xr_data.join("config"));
@@ -543,15 +566,16 @@ pub(crate) fn vpn_import(env: &Env, path_arg: &str, enable_flag: &str) -> (i32, 
     let en = import_write(env, &src, tgt, enable_flag);
 
     if vm::running(env) {
-        if vpn_sync_host(env).is_none() {
-            // 刚写入的配置目录不存在（创建失败）：客机侧本轮不更新，只记调试日志
-            dlog_env(env, "vpn", "导入后同步客机配置：配置目录不存在");
-        }
         if en {
             let host = env.run_dir().join("guest/host");
-            fsx::copy_logged(env, &src, host.join("openvpn.ovpn"));
-            fsx::write_logged(env, host.join("openvpn.cmd"), vpn_next_cmd(env, "enable"));
+            fsx::mkdirs_logged(env, &host);
+            fsx::copy_logged(
+                env,
+                vpn_dir.join(format!("{id}.ovpn")),
+                host.join("openvpn.ovpn"),
+            );
         }
+        push_host_vpn(env);
     }
     log::info(env, "xr", "已导入 OpenVPN 配置");
     (
@@ -610,6 +634,9 @@ fn profile_reached(guest: &Path, tid: &str, want: bool) -> bool {
 fn wait_profile(env: &Env, tid: &str, want: bool, cmd_trim: &str) -> (i32, String) {
     let guest = env.run_dir().join("guest/guest");
     for _ in 0..env.vpn_wait {
+        if !vm::running(env) {
+            break;
+        }
         let ack = fs::read_to_string(guest.join("openvpn.ack")).unwrap_or_default();
         if ack.trim() == cmd_trim || profile_reached(&guest, tid, want) {
             return (0, VPN_OK.to_owned());
@@ -621,41 +648,46 @@ fn wait_profile(env: &Env, tid: &str, want: bool, cmd_trim: &str) -> (i32, Strin
 
 /// 按编号启用或停用一份配置：检查编号与文件，未运行时只允许停用；运行中写入状态、同步客机、下发命令并等待。
 fn apply_profile_toggle(env: &Env, tid: &str, want: bool) -> (i32, String) {
-    let vpn_dir = env.vpn_dir();
-    vpn_migrate_legacy(env);
     if !valid_profile_id(tid) {
         return (1, "{\"ok\":false,\"error\":\"配置无效\"}".to_owned());
     }
-    let ovpn = vpn_dir.join(format!("{tid}.ovpn"));
-    if !fs::metadata(&ovpn).is_ok_and(|ovpn_meta| ovpn_meta.len() > 0) {
-        return (1, "{\"ok\":false,\"error\":\"配置不存在\"}".to_owned());
-    }
-    if !vm::running(env) {
-        if want {
-            return (1, VPN_NOT_RUNNING.to_owned());
+    crate::cli::uci_sync::pull_guest_vpn(env);
+    let cmd_line = {
+        let _guard = crate::cli::uci_sync::acquire_lock(env);
+        let vpn_dir = env.vpn_dir();
+        vpn_migrate_legacy(env);
+        let ovpn = vpn_dir.join(format!("{tid}.ovpn"));
+        if !fs::metadata(&ovpn).is_ok_and(|ovpn_meta| ovpn_meta.len() > 0) {
+            return (1, "{\"ok\":false,\"error\":\"配置不存在\"}".to_owned());
         }
-        fsx::write_logged(env, vpn_dir.join(format!("{tid}.enabled")), "0\n");
+        if !vm::running(env) {
+            if want {
+                return (1, VPN_NOT_RUNNING.to_owned());
+            }
+            fsx::write_logged(env, vpn_dir.join(format!("{tid}.enabled")), "0\n");
+            vpn_mirror_legacy(env);
+            return (0, VPN_OK.to_owned());
+        }
+        let multi = env.run_dir().join("guest/guest/openvpn.multi").is_file();
+        if want && !multi {
+            disable_all_profiles(env, &vpn_dir);
+        }
+        fsx::write_logged(
+            env,
+            vpn_dir.join(format!("{tid}.enabled")),
+            if want { "1\n" } else { "0\n" },
+        );
         vpn_mirror_legacy(env);
-        return (0, VPN_OK.to_owned());
-    }
-    let multi = env.run_dir().join("guest/guest/openvpn.multi").is_file();
-    if want && !multi {
-        disable_all_profiles(env, &vpn_dir);
-    }
-    fsx::write_logged(
-        env,
-        vpn_dir.join(format!("{tid}.enabled")),
-        if want { "1\n" } else { "0\n" },
-    );
-    vpn_mirror_legacy(env);
-    let any = vpn_sync_host(env).unwrap_or(false);
-    let host = env.run_dir().join("guest/host");
-    if want {
-        fsx::copy_logged(env, &ovpn, host.join("openvpn.ovpn"));
-    }
-    let cmd_act = if any { "enable" } else { "disable" };
-    let cmd_line = vpn_next_cmd(env, cmd_act);
-    fsx::write_logged(env, host.join("openvpn.cmd"), &cmd_line);
+        let any = vpn_sync_host(env).unwrap_or(false);
+        let host = env.run_dir().join("guest/host");
+        if want {
+            fsx::copy_logged(env, &ovpn, host.join("openvpn.ovpn"));
+        }
+        let cmd_act = if any { "enable" } else { "disable" };
+        let next = vpn_next_cmd(env, cmd_act);
+        fsx::write_logged(env, host.join("openvpn.cmd"), &next);
+        next
+    };
     wait_profile(env, tid, want, cmd_line.trim())
 }
 
@@ -705,6 +737,9 @@ fn legacy_sync_profiles(env: &Env, vpn_dir: &Path, want: bool) {
 fn wait_legacy(env: &Env, want: bool) -> (i32, String) {
     let guest = env.run_dir().join("guest/guest");
     for _ in 0..env.vpn_wait {
+        if !vm::running(env) {
+            break;
+        }
         let vst = fs::read_to_string(guest.join("openvpn.status"))
             .unwrap_or_default()
             .trim()
@@ -724,34 +759,38 @@ fn wait_legacy(env: &Env, want: bool) -> (i32, String) {
 
 /// 不指定编号时整体启用或停用：要求有旧版单份配置，写入总开关并同步各份配置；运行中同步客机、下发命令并等待。
 fn apply_legacy_toggle(env: &Env, act: &str, want: bool) -> (i32, String) {
-    let vpn_dir = env.vpn_dir();
-    let legacy = env.xr_data.join("config/openvpn.ovpn");
-    if !legacy.is_file() {
-        return (1, "{\"ok\":false,\"error\":\"未导入配置\"}".to_owned());
-    }
-    fsx::mkdirs_logged(env, env.xr_data.join("config"));
-    fsx::write_logged(
-        env,
-        env.xr_data.join("config/openvpn.enabled"),
-        if want { "1\n" } else { "0\n" },
-    );
-    legacy_sync_profiles(env, &vpn_dir, want);
-    if !vm::running(env) {
-        if want {
-            return (1, VPN_NOT_RUNNING.to_owned());
+    crate::cli::uci_sync::pull_guest_vpn(env);
+    {
+        let _guard = crate::cli::uci_sync::acquire_lock(env);
+        let vpn_dir = env.vpn_dir();
+        let legacy = env.xr_data.join("config/openvpn.ovpn");
+        if !legacy.is_file() {
+            return (1, "{\"ok\":false,\"error\":\"未导入配置\"}".to_owned());
         }
-        return (0, VPN_OK.to_owned());
+        fsx::mkdirs_logged(env, env.xr_data.join("config"));
+        fsx::write_logged(
+            env,
+            env.xr_data.join("config/openvpn.enabled"),
+            if want { "1\n" } else { "0\n" },
+        );
+        legacy_sync_profiles(env, &vpn_dir, want);
+        if !vm::running(env) {
+            if want {
+                return (1, VPN_NOT_RUNNING.to_owned());
+            }
+            return (0, VPN_OK.to_owned());
+        }
+        let host = env.run_dir().join("guest/host");
+        fsx::mkdirs_logged(env, &host);
+        if vpn_dir.is_dir() && vpn_sync_host(env).is_none() {
+            // 检查与同步之间目录被删除：客机侧本轮不更新，只记调试日志
+            dlog_env(env, "vpn", "切换单配置时同步客机配置：配置目录不存在");
+        }
+        if want {
+            fsx::copy_logged(env, &legacy, host.join("openvpn.ovpn"));
+        }
+        fsx::write_logged(env, host.join("openvpn.cmd"), vpn_next_cmd(env, act));
     }
-    let host = env.run_dir().join("guest/host");
-    fsx::mkdirs_logged(env, &host);
-    if vpn_dir.is_dir() && vpn_sync_host(env).is_none() {
-        // 检查与同步之间目录被删除：客机侧本轮不更新，只记调试日志
-        dlog_env(env, "vpn", "切换单配置时同步客机配置：配置目录不存在");
-    }
-    if want {
-        fsx::copy_logged(env, &legacy, host.join("openvpn.ovpn"));
-    }
-    fsx::write_logged(env, host.join("openvpn.cmd"), vpn_next_cmd(env, act));
     wait_legacy(env, want)
 }
 
@@ -777,34 +816,26 @@ pub(crate) fn vpn_set(env: &Env, act: &str, tid: &str) -> (i32, String) {
     }
 }
 
-/// `xr vpn-delete <ID>`：删除一份配置，原来启用时同步给客机；返回（退出码, JSON 结果），配置无效或不存在时返回 1。
+/// `xr vpn-delete <ID>`：删除一份配置，运行中立即同步给客机（无论原配置是否启用）；返回（退出码, JSON 结果），配置无效或不存在时返回 1。
 #[must_use]
 pub(crate) fn vpn_delete(env: &Env, did: &str) -> (i32, String) {
-    vpn_migrate_legacy(env);
     if !valid_profile_id(did) {
         return (1, "{\"ok\":false,\"error\":\"配置无效\"}".to_owned());
     }
+    crate::cli::uci_sync::pull_guest_vpn(env);
+    let _guard = crate::cli::uci_sync::acquire_lock(env);
+    vpn_migrate_legacy(env);
     let vpn_dir = env.vpn_dir();
     let ovpn = vpn_dir.join(format!("{did}.ovpn"));
     if !ovpn.is_file() {
         return (1, "{\"ok\":false,\"error\":\"配置不存在\"}".to_owned());
     }
-    let was_en = fs::read_to_string(vpn_dir.join(format!("{did}.enabled")))
-        .is_ok_and(|text| text.trim() == "1");
     fsx::remove_logged(env, &ovpn);
     fsx::remove_logged(env, vpn_dir.join(format!("{did}.name")));
     fsx::remove_logged(env, vpn_dir.join(format!("{did}.enabled")));
     vpn_mirror_legacy(env);
     if vm::running(env) {
-        let any = vpn_sync_host(env).unwrap_or(false);
-        if was_en || !any {
-            let host = env.run_dir().join("guest/host");
-            if !any {
-                fsx::remove_logged(env, host.join("openvpn.ovpn"));
-            }
-            let act = if any { "enable" } else { "disable" };
-            fsx::write_logged(env, host.join("openvpn.cmd"), vpn_next_cmd(env, act));
-        }
+        push_host_vpn(env);
     }
     log::info(env, "xr", "已删除 OpenVPN 配置");
     (0, "{\"ok\":true}".to_owned())
@@ -825,6 +856,9 @@ pub(crate) fn traffic_split(env: &Env, wait_secs: u64) -> (i32, String) {
     let acct_file = env.run_dir().join("guest/guest/acct");
     let expected = format!("ts={ts}");
     for _ in 0..wait_secs.saturating_mul(5) {
+        if !vm::running(env) {
+            break;
+        }
         if let Ok(content) = fs::read_to_string(&acct_file) {
             let mut lines = content.lines();
             if lines.next().unwrap_or("") == expected {

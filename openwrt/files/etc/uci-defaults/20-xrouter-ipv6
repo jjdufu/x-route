@@ -6,6 +6,7 @@ uci -q batch <<'U'
 set network.xr_eth0=device
 set network.xr_eth0.name='eth0'
 set network.xr_eth0.ipv6='0'
+set network.lan.ipv6='0'
 delete network.globals.ula_prefix
 delete network.lan.ip6assign
 set dhcp.@dnsmasq[0].filter_aaaa='1'

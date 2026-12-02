@@ -333,4 +333,118 @@ chk '[ "$(cat "$T/sys/tun0/mtu")" = 1400 ] && [ "$($TM show)" = "tun0 1400 1360 
 rm -rf "$T/sys/tun0"; $TM apply
 chk '[ ! -f "$T/tun/tun0.cap" ] && [ ! -f "$T/tun/tun0.proto" ]'
 
+# 13. OpenVPN 双向同步（xrouter-vpnsync）、热插拔钩子（90-xrouter）、路由去重、公网路由豁免与 best_gw 脱敏
+VP="$T/vp"; mkdir -p "$VP/bin" "$VP/ctl/host/vpn" "$VP/ctl/guest" "$VP/ovpn" "$VP/tmp"
+: > "$VP/uci.db"
+cat > "$VP/bin/uci" <<'EOU'
+#!/bin/sh
+[ "$1" = -q ] && shift
+DB="$VP_DB"
+case "$1" in
+  show) grep "^${2}\." "$DB" 2>/dev/null || true ;;
+  get)
+    v="$(awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,""); gsub(/^'\''|'\''$/,""); print; f=1; exit} END{exit(f?0:1)}' "$DB" 2>/dev/null)" || exit 1
+    printf '%s\n' "$v" ;;
+  set)
+    k="${2%%=*}"; val="${2#*=}"; val="${val#\'}"; val="${val%\'}"
+    grep -v "^${k}=" "$DB" > "$DB.tmp" 2>/dev/null || : > "$DB.tmp"
+    if [ "$val" = openvpn ] && [ "${k#openvpn.}" = "${k##*.}" ]; then
+      printf '%s=%s\n' "$k" "$val" >> "$DB.tmp"
+    else
+      printf "%s='%s'\n" "$k" "$val" >> "$DB.tmp"
+    fi
+    mv -f "$DB.tmp" "$DB" ;;
+  delete)
+    grep -vE "^${2}(=|\.)" "$DB" > "$DB.tmp" 2>/dev/null || : > "$DB.tmp"
+    mv -f "$DB.tmp" "$DB" ;;
+  commit) echo "commit $2" >> "$VP_CALLS" ;;
+esac
+exit 0
+EOU
+cat > "$VP/init-ovpn" <<'EOI'
+#!/bin/sh
+echo "openvpn $1" >> "$VP_CALLS"
+exit 0
+EOI
+printf '#!/bin/sh\nexit 0\n' > "$VP/hotplug-bin"
+chmod +x "$VP/bin/uci" "$VP/init-ovpn" "$VP/hotplug-bin"
+VPS() {
+  VP_DB="$VP/uci.db" VP_CALLS="$VP/calls" XRG_CTL="$VP/ctl" XRG_OVPN_DIR="$VP/ovpn" XRG_TMP="$VP/tmp" \
+    XRG_INIT_OVPN="$VP/init-ovpn" XRG_HOTPLUG_BIN="$VP/hotplug-bin" PATH="$VP/bin:$PATH" sh "$LX/xrouter-vpnsync" "$@"
+}
+# 13a. 预置残缺僵尸节 xr_zombie（配置文件已被 LuCI 删除 unlink）+ LuCI 原生创建的 luci_re（未同步过）
+printf '%s\n' \
+  "openvpn.custom_config=openvpn" "openvpn.custom_config.config='/etc/openvpn/my-vpn.conf'" \
+  "openvpn.xr_zombie=openvpn" "openvpn.xr_zombie.enabled='1'" "openvpn.xr_zombie.config='$VP/ovpn/xr_zombie.conf'" \
+  "openvpn.luci_re=openvpn" "openvpn.luci_re.enabled='1'" "openvpn.luci_re.config='$VP/ovpn/luci_re.ovpn'" > "$VP/uci.db"
+printf 'client\nremote 198.51.100.10 1194\n' > "$VP/ovpn/luci_re.ovpn"
+# 手机侧导入未启用的 home（enabled=0）并执行 apply：僵尸节被清除、LuCI 的 luci_re 保留且不触发 stop、home 写入 UCI 且不含覆盖用户脚本的 up/down
+printf 'client\nremote 198.51.100.20 1194\nup /etc/rtvpn/watch.sh\n' > "$VP/ctl/host/vpn/home.ovpn"
+echo 0 > "$VP/ctl/host/vpn/home.enabled"
+echo "disable 101" > "$VP/ctl/host/openvpn.cmd"
+VPS apply
+chk '! grep -q "xr_zombie" "$VP/uci.db" && grep -q "^openvpn\.luci_re=openvpn$" "$VP/uci.db" && grep -q "^openvpn\.xr_home=openvpn$" "$VP/uci.db"'
+chk '! grep -q "^up /etc/openvpn/xrouter-up.sh$" "$VP/ovpn/xr_home.conf" && grep -qx "openvpn reload" "$VP/calls"'
+chk '[ "$(cat "$VP/ctl/guest/openvpn.ack")" = "disable 101" ] && [ -s "$VP/ctl/guest/vpn/luci_re.ovpn" ] && [ -s "$VP/ctl/guest/vpn/home.ovpn" ]'
+chk 'grep -q "^luci_re|1|luci_re|" "$VP/ctl/guest/openvpn.uci" && grep -q "^home|0|xr_home|" "$VP/ctl/guest/openvpn.uci"'
+# 13b. 无变更再次 poll：不重写 guest/openvpn.uci（保护闪存）
+rev1="$(head -n 1 "$VP/ctl/guest/openvpn.uci")"
+VPS poll
+chk '[ "$(head -n 1 "$VP/ctl/guest/openvpn.uci")" = "$rev1" ]'
+# 13c. 在 LuCI 中删除 xr_home（模拟只 unlink 配置文件）：poll 自动清除残留 UCI 节并更新版本号，移除 guest/vpn/home.ovpn
+rm -f "$VP/ovpn/xr_home.conf"
+VPS poll
+rev2="$(head -n 1 "$VP/ctl/guest/openvpn.uci")"
+chk '[ "$rev2" != "$rev1" ] && ! grep -q "^home|" "$VP/ctl/guest/openvpn.uci" && [ ! -e "$VP/ctl/guest/vpn/home.ovpn" ] && ! grep -q "xr_home" "$VP/uci.db"'
+# 13d. 手机侧随后也删除 luci_re（此时已在 .xrouter-known 中）：apply 彻底删除 luci_re 并 stop openvpn
+rm -f "$VP/ctl/host/vpn/home.ovpn" "$VP/ctl/host/vpn/home.enabled"
+: > "$VP/calls"; echo "disable 102" > "$VP/ctl/host/openvpn.cmd"
+VPS apply
+chk '! grep -q "luci_re" "$VP/uci.db" && [ ! -e "$VP/ovpn/luci_re.ovpn" ] && grep -qx "openvpn stop" "$VP/calls"'
+
+# 13e. 90-xrouter 热插拔脚本：被 source 时不得 exit，且能把 INSTANCE 名与外层协议传给 xrouter-up.sh
+HP="$ROOT/openwrt/files/etc/hotplug.d/openvpn/90-xrouter"
+chk '! grep -Eq "(^|[[:space:]];?)exit([[:space:]]|\$)" "$HP"'
+mkdir -p "$T/hpbin"
+printf '#!/bin/sh\necho "up name=${XR_INSTANCE} act=${ACTION}" >> "%s/hp.calls"\n' "$T" > "$T/hpbin/up.sh"
+printf '#!/bin/sh\necho "dn name=${XR_INSTANCE} act=${ACTION}" >> "%s/hp.calls"\n' "$T" > "$T/hpbin/dn.sh"
+chmod +x "$T/hpbin/up.sh" "$T/hpbin/dn.sh"
+sed -e "s#/etc/openvpn/xrouter-up.sh#$T/hpbin/up.sh#g" -e "s#/etc/openvpn/xrouter-down.sh#$T/hpbin/dn.sh#g" "$HP" > "$T/hpbin/hook.sh"
+( ACTION=up INSTANCE=xr_aligw_re . "$T/hpbin/hook.sh"; echo after >> "$T/hp.calls" )
+chk '[ "$(tr "\n" ";" < "$T/hp.calls")" = "up name=xr_aligw_re act=up;after;" ]'
+
+# 13f. xrouter-vpnstat 路由去重 + OpenClash @localnetwork 公网路由同步 + xrouter-diag best_gw 脱敏
+mkdir -p "$T/sys/tun0" "$T/tun"; echo 1342 > "$T/sys/tun0/mtu"; echo aligw_re > "$T/tun/tun0.name"
+cat > "$T/bin/ip" <<'EOF'
+#!/bin/sh
+case "$*" in
+  "-4 -o addr show dev tun0") echo "5: tun0    inet 10.58.88.10/24 scope global tun0" ;;
+  "-4 route show dev tun0") printf '%s\n' "10.58.88.0/24 proto kernel" "10.58.88.0/24 via 10.58.88.1" "47.94.238.107 via 10.58.88.1" ;;
+esac
+exit 0
+EOF
+printf '#!/bin/sh\n[ "$1" = clash ] && exit 0; exit 1\n' > "$T/bin/pidof"
+cat > "$T/bin/nft" <<'EOF'
+#!/bin/sh
+echo "nft $*" >> "$MOCK/oc_nft.calls"
+case "$*" in
+  "list set inet fw4 localnetwork") exit 0 ;;
+  "get element inet fw4 localnetwork "*) exit 0 ;;
+  "add element inet fw4 localnetwork "*) exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$T/bin/ip" "$T/bin/pidof" "$T/bin/nft"
+$VS
+chk '[ "$(cat "$T/ctl/guest/openvpn.tunnels")" = "tun0|aligw_re|10.58.88.10/24|1342|10.58.88.0/24,47.94.238.107" ]'
+chk 'grep -qx "nft add element inet fw4 localnetwork { 47.94.238.107 }" "$T/oc_nft.calls" && ! grep -q "10.58.88.0/24" "$T/oc_nft.calls"'
+cat > "$T/diagbin/logread" <<'EOD'
+#!/bin/sh
+printf '%s\n' "net_route_v4_best_gw query: dst 0.0.0.0" "net_route_v4_best_gw query: dst 47.101.165.36"
+EOD
+chmod +x "$T/diagbin/logread"
+PATH="$T/diagbin:$PATH" sh "$LX/xrouter-diag" > "$T/diag2.out" 2>&1
+chk 'grep -q "dst 0.0.0.0" "$T/diag2.out" && grep -q "dst <VPN服务器>" "$T/diag2.out" && ! grep -q "47.101.165.36" "$T/diag2.out"'
+chk 'grep -q "USE_PROCD=1" "$VPN_INIT" && grep -q "procd_set_param respawn" "$VPN_INIT" && grep -q "^/etc/openvpn/$" "$ROOT/openwrt/files/etc/sysupgrade.conf"'
+
 if [ "$fail" = 0 ]; then echo "test-guest OK"; else echo "test-guest FAILED"; exit 1; fi

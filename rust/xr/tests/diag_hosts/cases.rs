@@ -89,3 +89,46 @@ fn redact_matches_fixture() -> Result<(), Failure> {
     }
     ensure_eq(got.as_str(), REDACT_OUT, "脱敏结果与金样一致")
 }
+
+/// 客机导出的 `guest/guest/vpn/*.ovpn` 与 `OpenVPN` 2.6+ `net_route_v[46]_best_gw query: dst <IP>` 日志均会脱敏，且保留 `0.0.0.0`/`::`。
+///
+/// # Errors
+///
+/// 准备文件失败或脱敏断言不成立时返回 [`Failure`]。
+#[test]
+fn redacts_guest_vpn_and_route_best_gw_query() -> Result<(), Failure> {
+    let dir = ensure_ok(tempfile::TempDir::new(), "建临时目录")?;
+    let mut env = Env::from_process();
+    env.xr_data = dir.path().to_path_buf();
+    let guest_uci_vpn = env.run_dir().join("guest/guest/vpn");
+    ensure_ok(fs::create_dir_all(&guest_uci_vpn), "建 guest/guest/vpn")?;
+    ensure_ok(
+        fs::write(
+            guest_uci_vpn.join("luci.ovpn"),
+            "remote 203.0.113.77 1194\n",
+        ),
+        "写 luci.ovpn",
+    )?;
+    let log_sample = concat!(
+        "net_route_v4_best_gw query: dst 0.0.0.0\n",
+        "net_route_v4_best_gw query: dst 47.101.165.36\n",
+        "net_route_v6_best_gw query: dst ::\n",
+        "net_route_v6_best_gw query: dst 2001:db8::99\n",
+        "peer 203.0.113.77 connected\n",
+    );
+    let got = diag::redact(&env, log_sample);
+    ensure(
+        got.contains("dst 0.0.0.0\n") && got.contains("dst ::\n"),
+        &format!("默认网关查询不应误脱敏：{got}"),
+    )?;
+    ensure(
+        !got.contains("47.101.165.36")
+            && !got.contains("2001:db8::99")
+            && !got.contains("203.0.113.77"),
+        &format!("真实 VPN 服务器地址不得残留：{got}"),
+    )?;
+    ensure(
+        got.contains("net_route_v4_best_gw query: dst <VPN服务器>\n"),
+        &format!("缺少路由查询占位符：{got}"),
+    )
+}

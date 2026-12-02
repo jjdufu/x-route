@@ -197,3 +197,54 @@ fn snapshot_if_follows_policy() -> Result<(), Failure> {
     )?;
     ensure_eq(&mem.quad, &[1_600_u64, 0, 0, 0], "内存跟上文件")
 }
+
+/// 状态跟踪型假 `iptables`/`ip6tables`：按链文件模拟 `-N`/`-F`/`-X`/`-S`/`-D`/`-nvxL`，验证关闭 `IPv6` 后 `XR_ACCT6` 被折算并删除，不会重复累加。
+const STATEFUL_IPT: &str = "#!/bin/sh\nd=$(dirname \"$0\")\npfx=$(basename \"$0\")\n[ \"$1\" = -w ] && shift\ncase \"$1\" in\n  -N) f=\"$d/$pfx.$2\"; [ -f \"$f\" ] && exit 1; : > \"$f\"; exit 0 ;;\n  -F) f=\"$d/$pfx.$2\"; [ -f \"$f\" ] || exit 1; : > \"$f\"; exit 0 ;;\n  -X) rm -f \"$d/$pfx.$2\"; exit 0 ;;\n  -D) exit 1 ;;\n  -S) [ -f \"$d/$pfx.$2\" ] && exit 0; exit 1 ;;\n  -A) f=\"$d/$pfx.$2\"; echo 0 >> \"$f\"; exit 0 ;;\n  -nvxL) echo h1; echo h2; f=\"$d/$pfx.$2\"; [ -f \"$f\" ] && while read -r b; do echo \"0 $b RETURN\"; done < \"$f\"; exit 0 ;;\nesac\nexit 0\n";
+
+/// 关闭 `IPv6`（`with_v6: true -> false`）时，`XR_ACCT6` 历史计数只折算进 `traffic.base` 一次并立即删除链，后续总量不翻倍。
+///
+/// # Errors
+///
+/// 准备环境失败或计数结果不符时返回 [`Failure`]。
+#[test]
+fn turning_ipv6_off_does_not_double_count() -> Result<(), Failure> {
+    let tmp = ensure_ok(TempDir::new(), "临时目录")?;
+    let mut env = env_at(&tmp.path().join("data"));
+    env.sysbin = tmp.path().join("sysbin");
+    ensure_ok(fs::create_dir_all(&env.sysbin), "建 sysbin")?;
+    ensure_ok(fs::create_dir_all(env.run_dir()), "建 run")?;
+    for name in ["iptables", "ip6tables"] {
+        let bin = env.sysbin.join(name);
+        ensure_ok(fs::write(&bin, STATEFUL_IPT), "写状态型假命令")?;
+        ensure_ok(
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)),
+            "chmod 假命令",
+        )?;
+        wait_exec_ready(&bin)?;
+    }
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+
+    super::acct_setup(&ctx, true);
+    ensure_ok(
+        fs::write(env.sysbin.join("iptables.XR_ACCT_UP"), "0\n500\n"),
+        "模拟 IPv4 上行 500B",
+    )?;
+    ensure_ok(
+        fs::write(env.sysbin.join("ip6tables.XR_ACCT6_UP"), "0\n1000\n"),
+        "模拟 IPv6 上行 1000B",
+    )?;
+    ensure_eq(
+        &super::acct_total_locked(&ctx),
+        &[1_500_u64, 0, 0, 0],
+        "关闭前合计 1500B",
+    )?;
+
+    super::acct_setup(&ctx, false);
+    ensure(!super::acct_present6(&ctx), "关闭 IPv6 后删除 XR_ACCT6")?;
+    ensure_eq(
+        &super::acct_total_locked(&ctx),
+        &[1_500_u64, 0, 0, 0],
+        "关闭 IPv6 后不翻倍",
+    )
+}

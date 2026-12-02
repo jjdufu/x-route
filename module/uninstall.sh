@@ -62,12 +62,27 @@ ${IPT} -X XR_FWD 2>/dev/null
 while ${IPT} -t nat -D POSTROUTING -j XR_NAT 2>/dev/null; do :; done
 ${IPT} -t nat -F XR_NAT 2>/dev/null
 ${IPT} -t nat -X XR_NAT 2>/dev/null
+while ${IPT} -t nat -D OUTPUT -j XR_DNS 2>/dev/null; do :; done
+${IPT} -t nat -F XR_DNS 2>/dev/null
+${IPT} -t nat -X XR_DNS 2>/dev/null
 while ${IP6T} -D FORWARD -j XR_FWD6 2>/dev/null; do :; done
 ${IP6T} -F XR_FWD6 2>/dev/null
 ${IP6T} -X XR_FWD6 2>/dev/null
+while ${IP6T} -D OUTPUT -j XR_OUT6 2>/dev/null; do :; done
+${IP6T} -F XR_OUT6 2>/dev/null
+${IP6T} -X XR_OUT6 2>/dev/null
 while ${IP6T} -t nat -D POSTROUTING -j XR_NAT6 2>/dev/null; do :; done
 ${IP6T} -t nat -F XR_NAT6 2>/dev/null
 ${IP6T} -t nat -X XR_NAT6 2>/dev/null
+command -v nft >/dev/null 2>&1 && nft delete table ip6 xrouter_v6 2>/dev/null
+if [ -f "${RUN}/tether_offload.orig" ]; then
+  _s="$(sed -n 1p "${RUN}/tether_offload.orig" 2>/dev/null)"
+  _p="$(sed -n 2p "${RUN}/tether_offload.orig" 2>/dev/null)"
+  if [ -z "$_s" ] || [ "$_s" = null ]; then settings delete global tether_offload_disabled >/dev/null 2>&1
+  else settings put global tether_offload_disabled "$_s" >/dev/null 2>&1; fi
+  [ "$_s" != 1 ] && ndc tether offload enable >/dev/null 2>&1
+  [ -n "$_p" ] && setprop persist.net.tethering.offload "$_p" >/dev/null 2>&1
+fi
 # 流量统计链（只计数）：先摘 INPUT/OUTPUT 钩子，再清空删除
 for t in "${IPT}" "${IP6T}"; do
   for c in XR_ACCT XR_ACCT6; do
@@ -93,8 +108,8 @@ fi
 ip link del xr1 2>/dev/null
 ndc ipfwd disable xrouter >/dev/null 2>&1
 ndc ipfwd disable xroute >/dev/null 2>&1
-# pref：固定热点网段、访问 VM 网段、VPN 网段、VM 出网、全局接管（见 docs/xrouter-plan/04）
-for pref in 4790 4800 4801 18800 18900 19050 19060 19100; do
+# pref：固定热点网段、访问 VM 网段、Fake-IP、VPN 网段、VM 出网、全局接管（见 docs/xrouter-plan/04）
+for pref in 4790 4800 4801 4802 18800 18900 19050 19060 19100; do
   while ip rule del pref "${pref}" 2>/dev/null; do :; done
   while ip -6 rule del pref "${pref}" 2>/dev/null; do :; done
 done

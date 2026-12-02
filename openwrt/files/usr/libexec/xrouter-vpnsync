@@ -1,0 +1,230 @@
+#!/bin/sh
+# XRouter: OpenVPN 配置双向同步（手机 host/vpn <-> OpenWrt UCI openvpn + /etc/openvpn）
+#   xrouter-vpnsync apply  按 host/openvpn.cmd 把手机侧配置同步到 OpenWrt，清理僵尸节并回写快照与 openvpn.ack
+#   xrouter-vpnsync poll   检测 LuCI 新增 / 修改 / 启停 / 删除的实例，清理残缺节并导出到 guest/vpn 与 guest/openvpn.uci
+# 路径可由环境覆盖（仅测试用）
+CTL="${XRG_CTL:-/var/run/xrouter}"
+OVPN_DIR="${XRG_OVPN_DIR:-/etc/openvpn}"
+TMP="${XRG_TMP:-/tmp/xrouter-vpnsync}"
+INIT_OVPN="${XRG_INIT_OVPN:-/etc/init.d/openvpn}"
+HOTPLUG_BIN="${XRG_HOTPLUG_BIN:-/usr/libexec/openvpn-hotplug}"
+KNOWN="${OVPN_DIR}/.xrouter-known"
+
+norm_en() {
+  case "$1" in
+    1|yes|true|on) echo 1 ;;
+    *) echo 0 ;;
+  esac
+}
+
+skip_sec() {
+  case "$1" in
+    ''|xrouter|custom_config|sample_server|sample_client) return 0 ;;
+    *[!A-Za-z0-9_]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+list_sections() {
+  uci -q show openvpn 2>/dev/null | sed -n 's/^openvpn\.\([A-Za-z0-9_]*\)=openvpn$/\1/p'
+}
+
+any_uci_enabled() {
+  for _s in $(list_sections); do
+    case "$_s" in custom_config|sample_server|sample_client) continue ;; esac
+    [ "$(norm_en "$(uci -q get "openvpn.${_s}.enabled" 2>/dev/null)")" = 1 ] || continue
+    _c="$(uci -q get "openvpn.${_s}.config" 2>/dev/null)"
+    if [ -z "$_c" ] || [ -s "$_c" ]; then return 0; fi
+  done
+  return 1
+}
+
+reload_service() {
+  [ -x "$INIT_OVPN" ] || return 0
+  if any_uci_enabled; then
+    "$INIT_OVPN" reload >/dev/null 2>&1 || "$INIT_OVPN" restart >/dev/null 2>&1 || true
+  else
+    "$INIT_OVPN" stop >/dev/null 2>&1 || true
+  fi
+}
+
+write_ovpn_conf() { # $1=实例名 $2=源ovpn $3=配置ID（多配置模式）
+  _sec="$1"; _src="$2"; _pid="${3:-}"
+  mkdir -p "$OVPN_DIR"
+  cp -f "$_src" "${OVPN_DIR}/${_sec}.ovpn"
+  {
+    echo "config ${OVPN_DIR}/${_sec}.ovpn"
+    echo "script-security 2"
+    if [ -n "$_pid" ]; then
+      echo "setenv XR_PROFILE ${_pid}"
+      grep -qE '^[[:space:]]*dev[[:space:]]' "$_src" || echo "dev tun"
+    fi
+    # 有 openvpn-hotplug 时由 /etc/hotplug.d/openvpn/90-xrouter 统一回调，不覆盖用户 .ovpn 自带的 up/down 脚本
+    if [ ! -x "$HOTPLUG_BIN" ] && ! grep -qE '^[[:space:]]*(up|down)[[:space:]]' "$_src"; then
+      echo "up /etc/openvpn/xrouter-up.sh"
+      echo "down /etc/openvpn/xrouter-down.sh"
+      echo "route-up /etc/openvpn/xrouter-up.sh"
+    fi
+    grep -qE '^[[:space:]]*sndbuf[[:space:]]' "$_src" || echo "sndbuf 524288"
+    grep -qE '^[[:space:]]*rcvbuf[[:space:]]' "$_src" || echo "rcvbuf 524288"
+    grep -qE '^[[:space:]]*txqueuelen[[:space:]]' "$_src" || echo "txqueuelen 500"
+  } > "${OVPN_DIR}/${_sec}.conf"
+}
+
+export_uci() { # $1=force(0|1)
+  _force="${1:-0}"
+  [ -d "$CTL" ] || return 0
+  mkdir -p "$TMP" "$OVPN_DIR" "${CTL}/guest/vpn"
+  : > "${TMP}/cur.raw"
+  _dirty=0
+  for _sec in $(list_sections); do
+    skip_sec "$_sec" && continue
+    _cfg="$(uci -q get "openvpn.${_sec}.config" 2>/dev/null)"
+    [ -n "$_cfg" ] || continue
+    _pid="${_sec#xr_}"
+    case "$_pid" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+    if [ ! -s "$_cfg" ]; then
+      # LuCI 删除会先 unlink 配置文件；若 UCI 节残留（未点保存应用或掉电），立即清掉防止 S90openvpn 每 5 秒崩溃死循环
+      uci -q delete "openvpn.${_sec}" 2>/dev/null || true
+      rm -f "${OVPN_DIR}/${_sec}.conf" "${OVPN_DIR}/${_sec}.ovpn" "${OVPN_DIR}/xr_${_pid}.conf" "${OVPN_DIR}/xr_${_pid}.ovpn"
+      _dirty=1
+      continue
+    fi
+    if [ "$_cfg" = "${OVPN_DIR}/${_sec}.conf" ] && [ -s "${OVPN_DIR}/${_sec}.ovpn" ]; then
+      _raw="${OVPN_DIR}/${_sec}.ovpn"
+    else
+      _raw="$_cfg"
+    fi
+    _en="$(norm_en "$(uci -q get "openvpn.${_sec}.enabled" 2>/dev/null)")"
+    _ck="$(cksum < "$_raw" 2>/dev/null | awk '{print $1 ":" $2}')"
+    printf '%s|%s|%s|%s|%s\n' "$_pid" "$_en" "$_sec" "$_ck" "$_raw" >> "${TMP}/cur.raw"
+  done
+  if [ -s "${TMP}/cur.raw" ]; then
+    sort -t'|' -k1,1 -u "${TMP}/cur.raw" > "${TMP}/cur"
+  else
+    : > "${TMP}/cur"
+  fi
+  rm -f "${TMP}/cur.raw"
+  if [ "$_dirty" = 1 ]; then
+    uci -q commit openvpn 2>/dev/null || true
+    reload_service
+    sync
+  fi
+  awk -F'|' '{print $1}' "${TMP}/cur" > "${TMP}/known.new"
+  if ! cmp -s "${TMP}/known.new" "$KNOWN" 2>/dev/null; then
+    mv -f "${TMP}/known.new" "$KNOWN"
+    sync
+  else
+    rm -f "${TMP}/known.new"
+  fi
+  awk -F'|' '{print $1 "|" $2 "|" $3 "|" $4}' "${TMP}/cur" > "${TMP}/uci.body"
+  if [ "$_force" != 1 ] && [ -f "${CTL}/guest/openvpn.uci" ] && cmp -s "${TMP}/uci.body" "${TMP}/uci.snap" 2>/dev/null; then
+    return 0
+  fi
+  for _gf in "${CTL}/guest/vpn"/*.ovpn; do
+    [ -f "$_gf" ] || continue
+    _gp="${_gf##*/}"; _gp="${_gp%.ovpn}"
+    awk -F'|' -v p="$_gp" '$1==p{found=1} END{exit(found?0:1)}' "${TMP}/cur" || rm -f "$_gf"
+  done
+  while IFS='|' read -r _pid _en _sec _ck _raw; do
+    if [ -z "$_pid" ] || [ ! -s "$_raw" ]; then continue; fi
+    _dst="${CTL}/guest/vpn/${_pid}.ovpn"
+    cmp -s "$_raw" "$_dst" 2>/dev/null || { cp -f "$_raw" "${_dst}.tmp" && mv -f "${_dst}.tmp" "$_dst"; }
+  done < "${TMP}/cur"
+  _seq="$(( $(cat "${TMP}/seq" 2>/dev/null || echo 0) + 1 ))"
+  echo "$_seq" > "${TMP}/seq"
+  _rev="$(date +%s)_$$_${_seq}"
+  { echo "rev=${_rev}"; cat "${TMP}/uci.body"; } > "${CTL}/guest/openvpn.uci.tmp" \
+    && mv -f "${CTL}/guest/openvpn.uci.tmp" "${CTL}/guest/openvpn.uci"
+  cp -f "${TMP}/uci.body" "${TMP}/uci.snap"
+  [ "$_force" = 1 ] || sync
+}
+
+apply_host() {
+  vdir="${CTL}/host/vpn"
+  cmd="$(cat "${CTL}/host/openvpn.cmd" 2>/dev/null)"
+  mkdir -p "$OVPN_DIR" "${CTL}/guest"
+  if [ -d "$vdir" ]; then
+    uci -q get openvpn.xrouter >/dev/null 2>&1 && uci -q set openvpn.xrouter.enabled=0
+    for _sec in $(list_sections); do
+      skip_sec "$_sec" && continue
+      _cfg="$(uci -q get "openvpn.${_sec}.config" 2>/dev/null)"
+      _pid="${_sec#xr_}"
+      case "$_pid" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+      if [ -n "$_cfg" ] && [ ! -s "$_cfg" ]; then
+        uci -q delete "openvpn.${_sec}" 2>/dev/null || true
+        rm -f "${OVPN_DIR}/${_sec}.conf" "${OVPN_DIR}/${_sec}.ovpn"
+        continue
+      fi
+      if [ ! -s "${vdir}/${_pid}.ovpn" ]; then
+        if [ "$_cfg" = "${OVPN_DIR}/${_sec}.conf" ] || grep -qxF "$_pid" "$KNOWN" 2>/dev/null; then
+          uci -q delete "openvpn.${_sec}" 2>/dev/null || true
+          [ -n "$_cfg" ] && rm -f "$_cfg"
+          rm -f "${OVPN_DIR}/${_sec}.conf" "${OVPN_DIR}/${_sec}.ovpn"
+        fi
+      fi
+    done
+    for _conf in "${OVPN_DIR}"/xr_*.conf; do
+      [ -f "$_conf" ] || continue
+      _sec="${_conf##*/}"; _sec="${_sec%.conf}"; _pid="${_sec#xr_}"
+      if [ ! -s "${vdir}/${_pid}.ovpn" ]; then
+        uci -q delete "openvpn.${_sec}" 2>/dev/null || true
+        rm -f "${OVPN_DIR}/${_sec}.conf" "${OVPN_DIR}/${_sec}.ovpn"
+      fi
+    done
+    for _f in "${vdir}"/*.ovpn; do
+      [ -s "$_f" ] || continue
+      _pid="${_f##*/}"; _pid="${_pid%.ovpn}"
+      case "$_pid" in ''|*[!A-Za-z0-9_]*) continue ;; esac
+      if uci -q get "openvpn.${_pid}" >/dev/null 2>&1 && ! uci -q get "openvpn.xr_${_pid}" >/dev/null 2>&1; then
+        _sec="$_pid"
+      else
+        _sec="xr_${_pid}"
+      fi
+      _old_cfg="$(uci -q get "openvpn.${_sec}.config" 2>/dev/null)"
+      write_ovpn_conf "$_sec" "$_f" "$_pid"
+      if [ -n "$_old_cfg" ] && [ "$_old_cfg" != "${OVPN_DIR}/${_sec}.conf" ] && [ "$_old_cfg" != "${OVPN_DIR}/${_sec}.ovpn" ]; then
+        rm -f "$_old_cfg"
+      fi
+      _en="$(norm_en "$(cat "${vdir}/${_pid}.enabled" 2>/dev/null)")"
+      uci -q set "openvpn.${_sec}=openvpn"
+      uci -q set "openvpn.${_sec}.enabled=${_en}"
+      uci -q set "openvpn.${_sec}.config=${OVPN_DIR}/${_sec}.conf"
+    done
+    uci -q commit openvpn 2>/dev/null || true
+    sync
+    reload_service
+    export_uci 1
+  else
+    case "${cmd%% *}" in
+      enable|reload)
+        src="${CTL}/host/openvpn.ovpn"
+        if [ -s "$src" ]; then
+          write_ovpn_conf xrouter "$src" ""
+          uci -q set openvpn.xrouter=openvpn
+          uci -q set openvpn.xrouter.enabled=1
+          uci -q set "openvpn.xrouter.config=${OVPN_DIR}/xrouter.conf"
+          uci -q commit openvpn 2>/dev/null || true
+          sync
+          if [ -x "$INIT_OVPN" ]; then "$INIT_OVPN" restart >/dev/null 2>&1 || true; fi
+        fi
+        ;;
+      disable)
+        uci -q set openvpn.xrouter.enabled=0 2>/dev/null || true
+        uci -q commit openvpn 2>/dev/null || true
+        sync
+        reload_service
+        ;;
+    esac
+    export_uci 0
+  fi
+  [ -x /usr/libexec/xrouter-vpnstat ] && /usr/libexec/xrouter-vpnstat
+  printf '%s\n' "$cmd" > "${CTL}/guest/openvpn.ack.tmp" && mv -f "${CTL}/guest/openvpn.ack.tmp" "${CTL}/guest/openvpn.ack"
+}
+
+case "${1:-}" in
+  apply) apply_host ;;
+  poll)  export_uci 0 ;;
+  *) echo "usage: xrouter-vpnsync apply|poll"; exit 2 ;;
+esac
+exit 0

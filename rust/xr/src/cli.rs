@@ -6,6 +6,8 @@ pub(crate) mod boot_tail;
 pub(crate) mod guest_stats;
 /// `xr status-json` 与 `xr status-line`：汇总服务状态。
 pub(crate) mod status;
+/// 客机 `UCI` `OpenVPN` 配置反向对账：把 `LuCI` 侧变更同步回手机。
+pub(crate) mod uci_sync;
 /// `VPN` 配置管理：导入、启用停用、删除，以及流量分流与目录浏览。
 pub(crate) mod vpn_cfg;
 

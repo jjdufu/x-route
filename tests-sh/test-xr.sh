@@ -152,8 +152,29 @@ prev_cmd="$(cat "$RUN/guest/host/openvpn.cmd" 2>/dev/null)"
 chk '$XR vpn-disable office_hk | grep -qx "{\"ok\":true}" && [ "$(cat "$RUN/guest/host/vpn/office_hk.enabled")" = 0 ] && [ "$(cat "$XR_DATA/config/vpn/home.enabled")" = 1 ]'
 wait
 rm -f "$RUN/guest/guest/openvpn.tunnels"
+prev_del_cmd="$(cat "$RUN/guest/host/openvpn.cmd" 2>/dev/null)"
 chk '$XR vpn-delete office_hk | grep -qx "{\"ok\":true}" && [ ! -e "$XR_DATA/config/vpn/office_hk.ovpn" ] && [ ! -e "$RUN/guest/host/vpn/office_hk.ovpn" ]'
+# 删除已停用配置（office_hk）时，即使仍有启用配置（home），也立即更新 openvpn.cmd 通知 LuCI 清理
+chk '[ "$(cat "$RUN/guest/host/openvpn.cmd")" != "$prev_del_cmd" ]'
 chk '$XR vpn-delete "$cjk_id" | grep -qx "{\"ok\":true}" && [ ! -e "$XR_DATA/config/vpn/${cjk_id}.ovpn" ]'
+# UTF-8 BOM + 中文注释 .ovpn 允许导入并剥离 BOM；未启用导入（传 0）也立即下发 openvpn.cmd 使 LuCI 可见
+mkdir -p "$XR_MEDIA/Download/vpn_utf8"
+printf '\357\273\277# 公司组网节点\nclient\ndev tun\nremote 127.0.0.1 1197\n' > "$XR_MEDIA/Download/vpn_utf8/bom_cn.ovpn"
+prev_imp_cmd="$(cat "$RUN/guest/host/openvpn.cmd" 2>/dev/null)"
+out_bom="$($XR vpn-import /storage/emulated/0/Download/vpn_utf8/bom_cn.ovpn 0)"
+chk 'echo "$out_bom" | J "d[\"ok\"] and d[\"id\"]==\"bom_cn\"" | grep -qx True && [ "$(cat "$RUN/guest/host/openvpn.cmd")" != "$prev_imp_cmd" ]'
+chk 'head -c 5 "$XR_DATA/config/vpn/bom_cn.ovpn" | grep -qx "# 公"'
+rm -rf "$XR_MEDIA/Download/vpn_utf8"
+# LuCI 反向对账：客机确认当前命令后，在 LuCI 中新增 luci_only 并删除 bom_cn -> SukiSU 自动同步，且可在 SukiSU 中删除 luci_only
+cp -f "$RUN/guest/host/openvpn.cmd" "$RUN/guest/guest/openvpn.ack"
+mkdir -p "$RUN/guest/guest/vpn"
+cp -f "$XR_DATA/config/vpn/home.ovpn" "$RUN/guest/guest/vpn/home.ovpn"
+printf 'client\ndev tun\nremote 127.0.0.1 1198\n' > "$RUN/guest/guest/vpn/luci_only.ovpn"
+printf 'rev=luci_rev_1\nhome|1|xr_home|1:1\nluci_only|0|luci_only|2:2\n' > "$RUN/guest/guest/openvpn.uci"
+chk '$XR status-json | J "sorted(p[\"id\"] for p in d[\"vpn\"][\"profiles\"])==[\"home\",\"luci_only\"]" | grep -qx True'
+chk '[ ! -e "$XR_DATA/config/vpn/bom_cn.ovpn" ] && [ -f "$XR_DATA/config/vpn/luci_only.ovpn" ]'
+chk '$XR vpn-delete luci_only | grep -qx "{\"ok\":true}" && [ ! -e "$XR_DATA/config/vpn/luci_only.ovpn" ] && [ ! -e "$RUN/guest/host/vpn/luci_only.ovpn" ]'
+rm -rf "$RUN/guest/guest/vpn" "$RUN/guest/guest/openvpn.uci" "$RUN/vpn.guest_rev"
 # 累计流量分来源：写 host/acct.cmd，虚拟机回 guest/acct（首行回显 ts）
 ( i=0; while [ $i -lt 30 ]; do c="$(cat "$RUN/guest/host/acct.cmd" 2>/dev/null)"; if [ -n "$c" ]; then printf 'ts=%s\n1 2 3 4 5 6 7 8\n' "${c#* }" > "$RUN/guest/guest/acct"; break; fi; sleep 0.1; i=$((i+1)); done ) &
 out="$($XR traffic-split)"

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 list_sh() {
   for d in module scripts openwrt/files tests-sh; do
     [ -d "$d" ] || continue
-    find "$d" -type f \( -name '*.sh' -o -path '*/init.d/*' -o -path '*/uci-defaults/*' -o -path '*/libexec/*' -o -path 'module/scripts/xr' \)
+    find "$d" -type f \( -name '*.sh' -o -path '*/init.d/*' -o -path '*/uci-defaults/*' -o -path '*/libexec/*' -o -path '*/hotplug.d/*' -o -path 'module/scripts/xr' \)
   done | sort
 }
 

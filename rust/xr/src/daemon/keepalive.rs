@@ -451,9 +451,10 @@ pub fn vm_guest_reset_pending(env: &Env) -> bool {
     fs::read_to_string(env.vmm_log()).is_ok_and(|text| vmm_has_guest_reset(&text))
 }
 
-/// 清理虚拟机退出后的客机运行态上报文件（`OpenClash`、`OpenVPN`、热点、`IPv6`），避免停机后残留旧状态。
+/// 清理虚拟机退出后的客机运行态上报文件（`OpenClash`、`OpenVPN`、热点、`IPv6`、停机同步回执），避免停机后残留旧状态。
 pub(crate) fn clear_guest_runtime_state(env: &Env) {
-    let guest_dir = env.run_dir().join("guest/guest");
+    let run = env.run_dir();
+    let guest_dir = run.join("guest/guest");
     for name in [
         "openclash.status",
         "openvpn.status",
@@ -461,11 +462,16 @@ pub(crate) fn clear_guest_runtime_state(env: &Env) {
         "openvpn.if",
         "openvpn.tunnels",
         "openvpn.routes",
+        "openvpn.connecting",
+        "openvpn.uci",
+        "sync.cap",
+        "sync.ack",
         "hotspot",
         "ipv6",
     ] {
         fsx::remove_logged(env, guest_dir.join(name));
     }
+    fsx::remove_logged(env, run.join("vpn.guest_rev"));
 }
 
 /// 去掉异常原因末尾的触发来源后缀（如 `（看门狗）`），使守护进程与看门狗对同一次崩溃共享去重键。
@@ -531,6 +537,19 @@ pub fn vm_exit_reason(env: &Env) -> String {
 /// 紧急撤销手机侧网络（执行 `net down`），返回码非 0 时写调试日志。
 pub(crate) fn routes_emergency_down(env: &Env) {
     note_rc(env, "run_net_hook", run_net_hook(env, "down"));
+}
+
+/// 结束仍在运行的启动保险丝看守进程并清理 `fuse_watch.pid` 与 `fuse` 标记。
+fn clear_fuse_watch(env: &Env) {
+    let pid_file = env.run_dir().join("fuse_watch.pid");
+    if let Ok(wp) = fs::read_to_string(&pid_file) {
+        let wp_trimmed = wp.trim();
+        if !wp_trimmed.is_empty() && is_pid_running(env, wp_trimmed) {
+            send_signal_logged(env, wp_trimmed, Signal::TERM);
+        }
+    }
+    fsx::remove_logged(env, pid_file);
+    fsx::remove_logged(env, env.fuse_file());
 }
 
 /// 关机中虚拟机已不在时只做必要清理：停分流、删运行状态、撤销网络、释放唤醒锁、删 `net.gw`。
@@ -620,6 +639,7 @@ pub(crate) fn emergency_teardown(env: &Env, why: &str) {
     if alive {
         return;
     }
+    clear_fuse_watch(env);
     crate::clash::stop_clash_mux(env);
     fsx::write_logged(env, run.join("last_error"), "服务意外退出\n");
     fsx::remove_logged(env, run.join("state"));

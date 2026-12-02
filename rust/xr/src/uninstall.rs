@@ -297,6 +297,10 @@ pub(crate) fn standard(env: &Env) -> i32 {
     drop_chains(env, &iptables_bin, &ip6tables_cmd);
     drop_bridge(env, &ip_cmd, &ndc);
     drop_rules(env, &ip_cmd);
+    let cfg = crate::config::Config::load(env);
+    let ctx = crate::net::common::NetCtx::new(env, &cfg);
+    crate::net::ipv6::v6_nft_teardown(env);
+    crate::net::ipv6::v6_tether_offload_restore(&ctx);
 
     cancel_notifications(env);
     fsx::write_logged(env, "/sys/power/wake_unlock", "xrouter\n");

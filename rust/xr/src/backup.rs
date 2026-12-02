@@ -393,6 +393,7 @@ fn build_zip(env: &Env, stage: &Path, firmware: &str) -> Result<Value, Fault> {
 /// 任一步失败时返回对应的 [`Fault`]。
 fn export_inner(env: &Env) -> Result<Value, Fault> {
     precheck(env)?;
+    crate::cli::uci_sync::pull_guest_vpn(env);
     let lines = guest_call(env, "export", EXPORT_WAIT)?;
     let firmware = lines
         .iter()
@@ -697,6 +698,7 @@ fn import_inner(env: &Env, path_arg: &str, restart: bool) -> Result<Value, Fault
     let applied = apply_config(env, &mut plan);
     let vpn = replace_vpn(env, &files, unix_now())?;
     vpn_mirror_legacy(env);
+    fsx::remove_logged(env, env.run_dir().join("vpn.guest_rev"));
     let name = src.file_name().and_then(OsStr::to_str).unwrap_or("");
     log::info(
         env,
@@ -711,6 +713,9 @@ fn import_inner(env: &Env, path_arg: &str, restart: bool) -> Result<Value, Fault
     let restart_val = if restart {
         restart_now(env)
     } else {
+        if vm::running(env) {
+            crate::cli::vpn_cfg::push_host_vpn(env);
+        }
         Value::Bool(true)
     };
     Ok(

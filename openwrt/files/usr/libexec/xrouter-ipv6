@@ -80,6 +80,7 @@ apply() {
     uci -q get "network.${sec}" >/dev/null || { uci -q set "network.${sec}=device"; uci -q set "network.${sec}.name=${d}"; }
     uci -q set "network.${sec}.ipv6=${v}"
   done
+  uci -q set "network.lan.ipv6=${v}"
   filter_v6=1; [ "$v" = 1 ] && filter_v6=0
   # lan（eth0，手机与虚拟机之间的链路）任何时候都不发 RA / DHCPv6；关闭 IPv6 时过滤 AAAA 防止应用尝试无效 IPv6 连接
   uci -q set "dhcp.@dnsmasq[0].filter_aaaa=${filter_v6}"

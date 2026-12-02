@@ -141,6 +141,7 @@ fn vpn_section(env: &Env, alive: bool) -> Value {
     let mut vst = "down".to_owned();
     let mut vaddr = String::new();
     if alive {
+        crate::cli::uci_sync::pull_guest_vpn(env);
         if let Ok(content) = fs::read_to_string(run.join("guest/guest/openvpn.status")) {
             let trimmed = content.trim();
             if !trimmed.is_empty() {

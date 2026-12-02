@@ -64,6 +64,7 @@ pub fn vpn_hosts(env: &Env) -> Vec<String> {
     for dir in [
         env.xr_data.join("config/vpn"),
         env.run_dir().join("guest/host/vpn"),
+        env.run_dir().join("guest/guest/vpn"),
     ] {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
@@ -179,7 +180,7 @@ fn strip_secret_blocks(input: &str) -> String {
     text
 }
 
-/// 按正则隐去网址、密码类键值、`UCI` 密码选项，并把 `[AF_INET]`/`[AF_INET6]` 后的地址换成占位符。
+/// 按正则隐去网址、密码类键值、`UCI` 密码选项，并把 `[AF_INET]`/`[AF_INET6]` 与 `OpenVPN` 路由查询后的服务器地址换成占位符。
 fn mask_patterns(mut text: String) -> String {
     if let Ok(re_url) = Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]*"#) {
         text = re_url.replace_all(&text, "<URL>").into_owned();
@@ -195,6 +196,19 @@ fn mask_patterns(mut text: String) -> String {
     if let Ok(re_af) = Regex::new(r"\[AF_INET6?\]\S*") {
         text = re_af
             .replace_all(&text, "[AF_INET]<VPN服务器>")
+            .into_owned();
+    }
+    if let Ok(re_gw) = Regex::new(r"(net_route_v[46]_best_gw query: dst )(\S+)") {
+        text = re_gw
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let prefix = caps.get(1).map_or("", |mat| mat.as_str());
+                let dst = caps.get(2).map_or("", |mat| mat.as_str());
+                if matches!(dst, "0.0.0.0" | "::") {
+                    format!("{prefix}{dst}")
+                } else {
+                    format!("{prefix}<VPN服务器>")
+                }
+            })
             .into_owned();
     }
     text

@@ -1,0 +1,7 @@
+#!/bin/sh
+# XRouter: OpenWrt openvpn-hotplug 回调钩子（由 /sbin/hotplug-call source 执行，勿用 exit）
+# 让 LuCI 添加的原生 .ovpn 实例与模块管理的实例统一上报隧道名称与外层协议（修复 tun0 名称与 MTU 计算），且不覆盖用户自定脚本。
+case "${ACTION:-}" in
+  up|route-up) ACTION="${ACTION:-}" XR_INSTANCE="${INSTANCE:-}" /etc/openvpn/xrouter-up.sh ;;
+  down)        ACTION="${ACTION:-}" XR_INSTANCE="${INSTANCE:-}" /etc/openvpn/xrouter-down.sh ;;
+esac

@@ -470,6 +470,7 @@ fn periodic(env: &Env, st: &mut DaemonState) {
             );
         }
     }
+    crate::cli::uci_sync::pull_guest_vpn(env);
     notify_update(env, &mut st.notify);
     rotate_all_logs(env);
 

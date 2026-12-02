@@ -195,7 +195,7 @@ fn on_ready(env: &Env) {
     diag::snap_bg(env, "服务就绪");
 }
 
-/// 稳定期内 `crosvm` 退出：客机自行重启待处理且守护进程在时通知守护进程（`USR2`）接手；否则拆保险丝并记失败。
+/// 稳定期内 `crosvm` 退出：客机自行重启待处理且守护进程在时通知守护进程（`USR2`）接手；守护进程已接手清理时只拆保险丝；否则拆保险丝并记失败。
 fn on_stable_exit(env: &Env) {
     if crate::daemon::keepalive::vm_guest_reset_pending(env) {
         let dpid = crate::daemon::pid(env);
@@ -203,6 +203,11 @@ fn on_stable_exit(env: &Env) {
             send_signal_logged(env, &dpid, Signal::USR2);
             return;
         }
+    }
+    let run = env.run_dir();
+    if run.join("teardown.last").is_file() || run.join("stopping").is_file() {
+        fsx::remove_logged(env, env.fuse_file());
+        return;
     }
     fsx::remove_logged(env, env.fuse_file());
     fail(env, "稳定期内 crosvm 退出", "服务意外退出");
@@ -329,8 +334,12 @@ pub(crate) fn vpn_sync_host(env: &Env) -> Option<bool> {
             }
         }
     }
-    if !any && let Some(first_file) = first {
-        fsx::copy_logged(env, first_file, host_dir.join("openvpn.ovpn"));
+    if !any {
+        if let Some(first_file) = first {
+            fsx::copy_logged(env, first_file, host_dir.join("openvpn.ovpn"));
+        } else {
+            fsx::remove_logged(env, host_dir.join("openvpn.ovpn"));
+        }
     }
     Some(any)
 }
@@ -365,11 +374,20 @@ fn boot_profiles(env: &Env, host: &Path) {
 
 /// 开机前准备 `VPN`：清掉客机上次的应答文件，按配置下发 `openvpn.cmd`（`enable`/`disable`）；兼容旧版单文件 `config/openvpn.ovpn`。
 pub(crate) fn vpn_boot_prepare(env: &Env) {
-    let guest = env.run_dir().join("guest/guest");
-    let host = env.run_dir().join("guest/host");
-    for name in ["openvpn.ack", "openvpn.multi", "openvpn.connecting"] {
+    let run = env.run_dir();
+    let guest = run.join("guest/guest");
+    let host = run.join("guest/host");
+    for name in [
+        "openvpn.ack",
+        "openvpn.multi",
+        "openvpn.connecting",
+        "openvpn.uci",
+        "sync.cap",
+        "sync.ack",
+    ] {
         fsx::remove_logged(env, guest.join(name));
     }
+    fsx::remove_logged(env, run.join("vpn.guest_rev"));
     if env.vpn_dir().is_dir() {
         boot_profiles(env, &host);
         return;
@@ -874,7 +892,63 @@ pub(crate) fn start_exec(env: &Env) -> i32 {
     0
 }
 
-/// `xr stop` 的实际执行：通知看守退出、先 `TERM` 后 `KILL` 停止 `crosvm`，拆除网络并清理运行状态；返回进程退出码。
+/// 停止 `crosvm` 前请支持 `sync.cap` 的客机先导出 `LuCI` 变更并执行 `sync`（最多等 2.5 秒），防止 `commit=30` 丢数据。
+fn sync_guest_before_stop(env: &Env) {
+    if !running(env) {
+        return;
+    }
+    let run = env.run_dir();
+    let guest = run.join("guest/guest");
+    if guest.join("sync.cap").is_file() {
+        let host = run.join("guest/host");
+        fsx::mkdirs_logged(env, &host);
+        let ts = format!("{}{}", unix_now(), std::process::id());
+        fsx::write_logged(env, host.join("sync.cmd"), format!("{ts}\n"));
+        let expect = format!("ts={ts}");
+        for _ in 0_u32..25_u32 {
+            if !running(env) {
+                break;
+            }
+            if fs::read_to_string(guest.join("sync.ack"))
+                .is_ok_and(|raw| raw.lines().next().unwrap_or("").trim() == expect)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    crate::cli::uci_sync::pull_guest_vpn(env);
+}
+
+/// 优雅请求 `crosvm stop`，未退出时依次发 `TERM` 与 `KILL`。
+fn terminate_crosvm(env: &Env, pid: &str) {
+    if !running(env) {
+        return;
+    }
+    let sock = env.run_dir().join("crosvm.sock");
+    let stop_status = Command::new(&env.crosvm)
+        .args(["stop", &sock.to_string_lossy()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    note_status(env, "crosvm stop", stop_status);
+    for _ in 0_i32..10_i32 {
+        if !running(env) {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    if running(env) && !pid.is_empty() {
+        send_signal_logged(env, pid, Signal::TERM);
+        thread::sleep(Duration::from_secs(5));
+    }
+    if running(env) && !pid.is_empty() {
+        send_signal_logged(env, pid, Signal::KILL);
+    }
+}
+
+/// `xr stop` 的实际执行：通知看守退出、刷盘同步、先 `TERM` 后 `KILL` 停止 `crosvm`，拆除网络并清理运行状态；返回进程退出码。
 ///
 /// `in_watch` 为 true 表示由保险丝看守自身调用，此时不再向看守发信号。
 #[must_use]
@@ -897,29 +971,8 @@ pub(crate) fn stop_exec(env: &Env, in_watch: bool) -> i32 {
         .trim()
         .to_owned();
     diag::snap(env, "停止前", 2);
-    if running(env) {
-        let sock = run.join("crosvm.sock");
-        let stop_status = Command::new(&env.crosvm)
-            .args(["stop", &sock.to_string_lossy()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        note_status(env, "crosvm stop", stop_status);
-        for _ in 0_i32..10_i32 {
-            if !running(env) {
-                break;
-            }
-            thread::sleep(Duration::from_secs(1));
-        }
-        if running(env) && !pid.is_empty() {
-            send_signal_logged(env, &pid, Signal::TERM);
-            thread::sleep(Duration::from_secs(5));
-        }
-        if running(env) && !pid.is_empty() {
-            send_signal_logged(env, &pid, Signal::KILL);
-        }
-    }
+    sync_guest_before_stop(env);
+    terminate_crosvm(env, &pid);
     crate::clash::stop_clash_mux(env);
     for path in [
         run.join("crosvm.pid"),

@@ -250,7 +250,7 @@ pub(crate) fn acct_hooks(ctx: &NetCtx<'_>) {
     }
 }
 
-/// 建立或刷新计数规则：首次建链时合并基线与快照并记录起始时间；局域网网段变化时先折算再重建规则，最后补齐跳转。
+/// 建立或刷新计数规则：首次建链时合并基线与快照并记录起始时间；局域网网段或 `IPv6` 开关变化时先折算再重建/清理规则，最后补齐跳转。
 pub(crate) fn acct_setup(ctx: &NetCtx<'_>, with_v6: bool) {
     let l4 = acct_lan4(ctx);
     let l6 = if with_v6 { acct_lan6(ctx) } else { Vec::new() };
@@ -271,6 +271,9 @@ pub(crate) fn acct_setup(ctx: &NetCtx<'_>, with_v6: bool) {
     }
     let sig_file = ctx.env.run_dir().join("acct.sig");
     let old_sig = fs::read_to_string(&sig_file).unwrap_or_default();
+    let had_v6 = old_sig
+        .split_once("|6:")
+        .is_some_and(|(_v4, v6)| !v6.trim().is_empty());
     if fresh || fresh6 || old_sig.trim() != sig.trim() {
         if !fresh {
             acct_fold(ctx);
@@ -278,6 +281,10 @@ pub(crate) fn acct_setup(ctx: &NetCtx<'_>, with_v6: bool) {
         acct_rules(ctx, false, "XR_ACCT", &l4);
         if with_v6 {
             acct_rules(ctx, true, "XR_ACCT6", &l6);
+        } else if had_v6 && acct_present6(ctx) {
+            acct_drop(ctx, true, "XR_ACCT6");
+        } else {
+            // IPv6 计数链本就不在位：无需删除
         }
         fsx::write_logged(ctx.env, &sig_file, format!("{sig}\n").as_bytes());
     }

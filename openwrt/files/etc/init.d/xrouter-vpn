@@ -1,20 +1,25 @@
 #!/bin/sh /etc/rc.common
-# XRouter: 挂载主机控制目录（控制通道）：启用 OpenVPN 配置并把实际路由写回主机；
+# XRouter: 挂载主机控制目录（控制通道）：双向同步 OpenVPN 配置并把实际路由写回主机；
 #          执行 IPv6 开关（host/ipv6.cmd）并上报实际状态（guest/ipv6）；
 #          按 host/diag.cmd 生成网络快照（guest/diag.txt，已脱敏）；
 #          按 host/hotspot.cmd 接管 / 交还热点网段（guest/hotspot 上报状态）；
 #          按 host/mtu 让 eth0 跟随手机上游 MTU（guest/mtu 上报实际值），全部 tun* 按上游 MTU 扣封装开销；
 #          按 host/time 跟手机对时；按 host/acct.cmd 输出手机 / 热点分来源流量（guest/acct）；
 #          按 host/stats.cmd 输出负载与在线设备（guest/stats，guest/stats.cap 为能力标记）；
-#          按 host/backup.cmd 导出 / 还原 OpenWrt 配置（guest/backup.tar.gz、guest/backup.ack，guest/backup.cap 为能力标记）。
+#          按 host/backup.cmd 导出 / 恢复 OpenWrt 配置（guest/backup.tar.gz、guest/backup.ack，guest/backup.cap 为能力标记）；
+#          按 host/sync.cmd 停机前同步文件系统（guest/sync.ack，guest/sync.cap 为能力标记）。
 # shellcheck disable=SC2034
 START=21
 STOP=15
+USE_PROCD=1
+EXTRA_COMMANDS="watch_loop"
 
 CTL=/var/run/xrouter
 
 refresh_routes() { /usr/libexec/xrouter-vpnstat; }
 refresh_clash() { [ -x /usr/libexec/xrouter-clashstat ] && /usr/libexec/xrouter-clashstat; }
+apply_vpn_cmd() { /usr/libexec/xrouter-vpnsync apply; }
+poll_vpn_uci() { [ -x /usr/libexec/xrouter-vpnsync ] && /usr/libexec/xrouter-vpnsync poll; }
 
 # 隧道增减（新连上 / 断开 / 多份配置各自起停）时按上游 MTU 重算全部 tun* 的 MTU 与 MSS
 tun_sig() { for d in /sys/class/net/tun*; do [ -d "$d" ] && printf '%s ' "${d##*/}"; done; }
@@ -30,97 +35,19 @@ sync_time() {
   fi
 }
 
-write_ovpn_conf() { # $1=实例名 $2=源ovpn $3=配置ID（多配置模式）
-  _sec="$1"; _src="$2"; _pid="${3:-}"
-  mkdir -p /etc/openvpn
-  cp -f "$_src" "/etc/openvpn/${_sec}.ovpn"
-  {
-    echo "config /etc/openvpn/${_sec}.ovpn"
-    echo "script-security 2"
-    if [ -n "$_pid" ]; then
-      echo "setenv XR_PROFILE ${_pid}"
-      echo "dev tun"
-    fi
-    echo "up /etc/openvpn/xrouter-up.sh"
-    echo "down /etc/openvpn/xrouter-down.sh"
-    echo "route-up /etc/openvpn/xrouter-up.sh"
-    # 性能（写在用户配置之后，同名选项以此为准；不改加密协商，不影响单文件无密码 .ovpn）：
-    #   OpenVPN 2.6+ 默认协商 AES-256-GCM / AES-128-GCM / ChaCha20，OpenSSL 走 ARMv8 AES 指令（硬件加速）；
-    #   收发缓冲 512KB（sysctl 已放宽 rmem_max / wmem_max），tun 发送队列 500。
-    #   MTU / MSS 不写死：由 xrouter-tunmtu 按上游 MTU 动态设置内核 tun 网卡与 nft MSS 钳制。
-    grep -qE '^[[:space:]]*sndbuf[[:space:]]' "$_src" || echo "sndbuf 524288"
-    grep -qE '^[[:space:]]*rcvbuf[[:space:]]' "$_src" || echo "rcvbuf 524288"
-    grep -qE '^[[:space:]]*txqueuelen[[:space:]]' "$_src" || echo "txqueuelen 500"
-  } > "/etc/openvpn/${_sec}.conf"
-}
-
-install_ovpn() {
-  src="${CTL}/host/openvpn.ovpn"
-  [ -s "$src" ] || return 1
-  write_ovpn_conf xrouter "$src" ""
-  uci -q set openvpn.xrouter=openvpn
-  uci -q set openvpn.xrouter.enabled=1
-  uci -q set openvpn.xrouter.config='/etc/openvpn/xrouter.conf'
-  uci -q commit openvpn
-  /etc/init.d/openvpn restart >/dev/null 2>&1
-}
-
-sync_vpn_dir() {
-  vdir="${CTL}/host/vpn"
-  [ -d "$vdir" ] || return 1
-  uci -q set openvpn.xrouter.enabled=0 2>/dev/null || true
-  for conf in /etc/openvpn/xr_*.conf; do
-    [ -f "$conf" ] || continue
-    sec="${conf##*/}"; sec="${sec%.conf}"; pid="${sec#xr_}"
-    if [ ! -s "${vdir}/${pid}.ovpn" ]; then
-      uci -q delete "openvpn.${sec}" 2>/dev/null || true
-      rm -f "/etc/openvpn/${sec}.conf" "/etc/openvpn/${sec}.ovpn"
-    fi
-  done
-  any_en=0
-  for f in "${vdir}"/*.ovpn; do
-    [ -s "$f" ] || continue
-    pid="${f##*/}"; pid="${pid%.ovpn}"
-    case "$pid" in ''|*[!A-Za-z0-9_]*) continue ;; esac
-    sec="xr_${pid}"
-    write_ovpn_conf "$sec" "$f" "$pid"
-    en="$(cat "${vdir}/${pid}.enabled" 2>/dev/null)"
-    [ "$en" = 1 ] && en=1 || en=0
-    [ "$en" = 1 ] && any_en=1
-    uci -q set "openvpn.${sec}=openvpn"
-    uci -q set "openvpn.${sec}.enabled=${en}"
-    uci -q set "openvpn.${sec}.config=/etc/openvpn/${sec}.conf"
-  done
-  uci -q commit openvpn
-  if [ "$any_en" = 1 ]; then
-    /etc/init.d/openvpn reload >/dev/null 2>&1 || /etc/init.d/openvpn restart >/dev/null 2>&1
-  else
-    /etc/init.d/openvpn stop >/dev/null 2>&1
+# 停机前刷盘请求（host/sync.cmd="<ts>"）：先把 LuCI 侧配置变化导出并执行 sync，再回写 guest/sync.ack="ts=<ts>"
+handle_sync_cmd() {
+  sy="$(cat "${CTL}/host/sync.cmd" 2>/dev/null)"
+  if [ -n "$sy" ] && [ "$sy" != "$lastsync" ]; then
+    lastsync="$sy"
+    poll_vpn_uci
+    sync
+    printf 'ts=%s\n' "$sy" > "${CTL}/guest/sync.ack.tmp" && mv -f "${CTL}/guest/sync.ack.tmp" "${CTL}/guest/sync.ack"
   fi
-  refresh_routes
-  return 0
 }
 
-apply_cmd() {
-  cmd="$(cat "${CTL}/host/openvpn.cmd" 2>/dev/null)"
-  if [ -d "${CTL}/host/vpn" ]; then
-    sync_vpn_dir
-  else
-    case "${cmd%% *}" in   # 命令后可带时间戳，同一命令重复下发也会执行
-      enable|reload) install_ovpn ;;
-      disable)
-        uci -q set openvpn.xrouter.enabled=0
-        uci -q commit openvpn
-        /etc/init.d/openvpn stop >/dev/null 2>&1
-        refresh_routes
-        ;;
-    esac
-  fi
-  printf '%s\n' "$cmd" > "${CTL}/guest/openvpn.ack.tmp" && mv -f "${CTL}/guest/openvpn.ack.tmp" "${CTL}/guest/openvpn.ack"
-}
-
-watch() {
-  last=""; last6=""; lastwan=""; lastdiag=""; lasths=""; lastmtu=""; lasttun=""; lasttime=""; lastacct=""; laststats=""; lastbackup=""; lastnetgen=""
+watch_loop() {
+  last=""; last6=""; lastwan=""; lastdiag=""; lasths=""; lastmtu=""; lasttun=""; lasttime=""; lastacct=""; laststats=""; lastbackup=""; lastnetgen=""; lastsync=""
   # 上报热点接管能力与状态（手机侧据此判断系统盘是否支持）
   /usr/libexec/xrouter-hotspot status > "${CTL}/guest/hotspot.tmp" && mv -f "${CTL}/guest/hotspot.tmp" "${CTL}/guest/hotspot"
   while :; do
@@ -128,7 +55,9 @@ watch() {
     cmd="$(cat "${CTL}/host/openvpn.cmd" 2>/dev/null)"
     if [ -n "$cmd" ] && [ "$cmd" != "$last" ]; then
       last="$cmd"
-      apply_cmd
+      apply_vpn_cmd
+    else
+      poll_vpn_uci
     fi
     c6="$(cat "${CTL}/host/ipv6.cmd" 2>/dev/null)"
     if [ -n "$c6" ] && [ "$c6" != "$last6" ]; then
@@ -216,15 +145,16 @@ watch() {
       { echo "ts=${dc#snap }"; /usr/libexec/xrouter-diag; } > "${CTL}/guest/diag.tmp" 2>&1
       mv -f "${CTL}/guest/diag.tmp" "${CTL}/guest/diag.txt"
     fi
+    handle_sync_cmd
     refresh_routes
     refresh_clash
-    sleep 2
+    sleep 1
+    handle_sync_cmd
+    sleep 1
   done
 }
 
-boot() { start; }
-
-start() {
+start_service() {
   mkdir -p "$CTL"
   if grep -qw virtiofs /proc/filesystems; then
     mount -t virtiofs xrctl "$CTL" 2>/dev/null || true
@@ -233,18 +163,20 @@ start() {
   echo 1 > "${CTL}/guest/openvpn.multi"
   echo 1 > "${CTL}/guest/stats.cap"
   echo 1 > "${CTL}/guest/backup.cap"
-  chmod 0755 /etc/openvpn/xrouter-up.sh /etc/openvpn/xrouter-down.sh 2>/dev/null || true
+  echo 1 > "${CTL}/guest/sync.cap"
+  chmod 0755 /etc/openvpn/xrouter-up.sh /etc/openvpn/xrouter-down.sh /etc/hotplug.d/openvpn/90-xrouter 2>/dev/null || true
   /usr/libexec/xrouter-ipv6 boot
   /usr/libexec/xrouter-acct init
   sync_time
   refresh_clash
-  watch &
-  echo $! > /var/run/xrouter-vpn.pid
+  procd_open_instance
+  procd_set_param command /bin/sh /etc/init.d/xrouter-vpn watch_loop
+  procd_set_param respawn 3600 2 0
+  procd_set_param stderr 1
+  procd_close_instance
 }
 
-stop() {
-  p="$(cat /var/run/xrouter-vpn.pid 2>/dev/null)"
-  [ -n "$p" ] && kill "$p" 2>/dev/null
+stop_service() {
+  sync
   umount "$CTL" 2>/dev/null || true
-  return 0
 }
