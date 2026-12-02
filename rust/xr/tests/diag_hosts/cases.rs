@@ -115,6 +115,8 @@ fn redacts_guest_vpn_and_route_best_gw_query() -> Result<(), Failure> {
         "net_route_v6_best_gw query: dst ::\n",
         "net_route_v6_best_gw query: dst 2001:db8::99\n",
         "peer 203.0.113.77 connected\n",
+        "[persist.sys.ocloud.url]: [https://ocloud.example.com]\n",
+        "[https://[2001:db8::88]:8443/api]\n",
     );
     let got = diag::redact(&env, log_sample);
     ensure(
@@ -124,8 +126,13 @@ fn redacts_guest_vpn_and_route_best_gw_query() -> Result<(), Failure> {
     ensure(
         !got.contains("47.101.165.36")
             && !got.contains("2001:db8::99")
-            && !got.contains("203.0.113.77"),
+            && !got.contains("203.0.113.77")
+            && !got.contains("2001:db8::88"),
         &format!("真实 VPN 服务器地址不得残留：{got}"),
+    )?;
+    ensure(
+        got.contains("[persist.sys.ocloud.url]: [<URL>]\n") && got.contains("[<URL>]\n"),
+        &format!("方括号包裹的 URL 应保留右括号：{got}"),
     )?;
     ensure(
         got.contains("net_route_v4_best_gw query: dst <VPN服务器>\n"),

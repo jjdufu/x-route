@@ -73,6 +73,8 @@ kernel_v6() {
   done
 }
 
+cmdval() { sed -n "s/.*[[:space:]]$1=\([^[:space:]]*\).*/\1/p" /proc/cmdline 2>/dev/null; }
+
 apply() {
   v="$1"
   for d in eth0 eth1 tun0; do
@@ -81,6 +83,14 @@ apply() {
     uci -q set "network.${sec}.ipv6=${v}"
   done
   uci -q set "network.lan.ipv6=${v}"
+  uci -q delete network.lan.ip6addr
+  uci -q delete network.lan.ip6gw
+  if [ "$v" = 1 ]; then
+    ip6="$(cmdval xr.ip6)"; [ -n "$ip6" ] || ip6="fd7a:7872:e9::254/64"
+    gw6="$(cmdval xr.gw6)"; [ -n "$gw6" ] || gw6="fd7a:7872:e9::1"
+    uci -q add_list network.lan.ip6addr="$ip6"
+    uci -q set network.lan.ip6gw="$gw6"
+  fi
   filter_v6=1; [ "$v" = 1 ] && filter_v6=0
   # lan（eth0，手机与虚拟机之间的链路）任何时候都不发 RA / DHCPv6；关闭 IPv6 时过滤 AAAA 防止应用尝试无效 IPv6 连接
   uci -q set "dhcp.@dnsmasq[0].filter_aaaa=${filter_v6}"

@@ -180,3 +180,8 @@ stop_service() {
   sync
   umount "$CTL" 2>/dev/null || true
 }
+
+# procd 以 /bin/sh /etc/init.d/xrouter-vpn watch_loop 直接启动时未经过 rc.common，此处直接进入循环
+if [ "${1:-}" = watch_loop ] && [ -z "${initscript:-}" ]; then
+  watch_loop
+fi

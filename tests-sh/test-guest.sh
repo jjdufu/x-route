@@ -440,11 +440,50 @@ chk '[ "$(cat "$T/ctl/guest/openvpn.tunnels")" = "tun0|aligw_re|10.58.88.10/24|1
 chk 'grep -qx "nft add element inet fw4 localnetwork { 47.94.238.107 }" "$T/oc_nft.calls" && ! grep -q "10.58.88.0/24" "$T/oc_nft.calls"'
 cat > "$T/diagbin/logread" <<'EOD'
 #!/bin/sh
-printf '%s\n' "net_route_v4_best_gw query: dst 0.0.0.0" "net_route_v4_best_gw query: dst 47.101.165.36"
+printf '%s\n' "net_route_v4_best_gw query: dst 0.0.0.0" "net_route_v4_best_gw query: dst 47.101.165.36" "[ocloud]: [https://ocloud.example.com]" "[https://[2001:db8::88]:8443/api]"
 EOD
 chmod +x "$T/diagbin/logread"
 PATH="$T/diagbin:$PATH" sh "$LX/xrouter-diag" > "$T/diag2.out" 2>&1
 chk 'grep -q "dst 0.0.0.0" "$T/diag2.out" && grep -q "dst <VPN服务器>" "$T/diag2.out" && ! grep -q "47.101.165.36" "$T/diag2.out"'
+chk 'grep -q "\[ocloud\]: \[<URL>\]" "$T/diag2.out" && ! grep -q "2001:db8::88" "$T/diag2.out"'
 chk 'grep -q "USE_PROCD=1" "$VPN_INIT" && grep -q "procd_set_param respawn" "$VPN_INIT" && grep -q "^/etc/openvpn/$" "$ROOT/openwrt/files/etc/sysupgrade.conf"'
+
+# 13g. 端到端验证 procd_set_param command：以 /bin/sh 直接拉起 xrouter-vpn watch_loop 时不得把 rc.common shebang 当注释退出，须真实响应 openvpn/stats/sync 命令
+WL="$T/wl"; mkdir -p "$WL/ctl/host/vpn" "$WL/ctl/guest" "$WL/libexec" "$WL/tmp" "$WL/ovpn"
+: > "$WL/uci.db"; : > "$WL/calls"
+printf '#!/bin/sh\nexit 0\n' > "$VP/bin/sync"; chmod +x "$VP/bin/sync"
+printf '#!/bin/sh\necho off\n' > "$WL/libexec/xrouter-hotspot"
+printf '#!/bin/sh\necho 0\n' > "$WL/libexec/xrouter-ipv6"
+printf '#!/bin/sh\necho cpu_pct=7\n' > "$WL/libexec/xrouter-stats"
+printf '#!/bin/sh\nexit 0\n' > "$WL/libexec/xrouter-vpnstat"
+printf '#!/bin/sh\nexit 0\n' > "$WL/libexec/xrouter-clashstat"
+cat > "$WL/libexec/xrouter-vpnsync" <<EOW
+#!/bin/sh
+exec env VP_DB="$WL/uci.db" VP_CALLS="$WL/calls" XRG_CTL="$WL/ctl" XRG_OVPN_DIR="$WL/ovpn" XRG_TMP="$WL/vptmp" XRG_INIT_OVPN="$VP/init-ovpn" XRG_HOTPLUG_BIN="$VP/hotplug-bin" PATH="$VP/bin:\$PATH" sh "$LX/xrouter-vpnsync" "\$@"
+EOW
+chmod +x "$WL/libexec/"*
+sed -e "s#^CTL=/var/run/xrouter\$#CTL=$WL/ctl#" \
+    -e "s#/usr/libexec/#$WL/libexec/#g" \
+    -e "s#/tmp/xrouter-#$WL/tmp/xrouter-#g" "$VPN_INIT" > "$WL/xrouter-vpn"
+procd_cmd="$(sed -n 's/^[[:space:]]*procd_set_param command //p' "$VPN_INIT" | sed "s#/etc/init.d/xrouter-vpn#$WL/xrouter-vpn#")"
+chk '[ "$procd_cmd" = "/bin/sh '"$WL"'/xrouter-vpn watch_loop" ]'
+printf 'client\nremote 198.51.100.30 1194\n' > "$WL/ctl/host/vpn/home.ovpn"
+echo 1 > "$WL/ctl/host/vpn/home.enabled"
+echo "enable 501" > "$WL/ctl/host/openvpn.cmd"
+echo "502" > "$WL/ctl/host/stats.cmd"
+echo "503" > "$WL/ctl/host/sync.cmd"
+PATH="$VP/bin:$PATH" $procd_cmd >/dev/null 2>&1 &
+wl_pid=$!
+i=0; while [ ! -f "$WL/ctl/guest/sync.ack" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+kill "$wl_pid" 2>/dev/null || true; wait "$wl_pid" 2>/dev/null || true
+chk '[ "$(cat "$WL/ctl/guest/hotspot" 2>/dev/null)" = off ] && [ "$(cat "$WL/ctl/guest/ipv6" 2>/dev/null)" = 0 ]'
+chk '[ "$(cat "$WL/ctl/guest/openvpn.ack" 2>/dev/null)" = "enable 501" ] && grep -q "^home|1|xr_home|" "$WL/ctl/guest/openvpn.uci"'
+chk '[ "$(head -n 1 "$WL/ctl/guest/stats" 2>/dev/null)" = "ts=502" ] && [ "$(cat "$WL/ctl/guest/sync.ack" 2>/dev/null)" = "ts=503" ]'
+# 已启用配置覆盖重导（内容变化）时触发 restart 而非仅 reload
+: > "$WL/calls"
+printf 'client\nremote 198.51.100.99 1194\n' > "$WL/ctl/host/vpn/home.ovpn"
+echo "enable 504" > "$WL/ctl/host/openvpn.cmd"
+"$WL/libexec/xrouter-vpnsync" apply
+chk 'grep -qx "openvpn restart" "$WL/calls"'
 
 if [ "$fail" = 0 ]; then echo "test-guest OK"; else echo "test-guest FAILED"; exit 1; fi

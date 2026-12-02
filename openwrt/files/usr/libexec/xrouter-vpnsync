@@ -172,6 +172,7 @@ apply_host() {
         rm -f "${OVPN_DIR}/${_sec}.conf" "${OVPN_DIR}/${_sec}.ovpn"
       fi
     done
+    _restart=0
     for _f in "${vdir}"/*.ovpn; do
       [ -s "$_f" ] || continue
       _pid="${_f##*/}"; _pid="${_pid%.ovpn}"
@@ -181,19 +182,26 @@ apply_host() {
       else
         _sec="xr_${_pid}"
       fi
+      _en="$(norm_en "$(cat "${vdir}/${_pid}.enabled" 2>/dev/null)")"
+      if [ "$_en" = 1 ] && [ -s "${OVPN_DIR}/${_sec}.ovpn" ] && ! cmp -s "$_f" "${OVPN_DIR}/${_sec}.ovpn" 2>/dev/null; then
+        _restart=1
+      fi
       _old_cfg="$(uci -q get "openvpn.${_sec}.config" 2>/dev/null)"
       write_ovpn_conf "$_sec" "$_f" "$_pid"
       if [ -n "$_old_cfg" ] && [ "$_old_cfg" != "${OVPN_DIR}/${_sec}.conf" ] && [ "$_old_cfg" != "${OVPN_DIR}/${_sec}.ovpn" ]; then
         rm -f "$_old_cfg"
       fi
-      _en="$(norm_en "$(cat "${vdir}/${_pid}.enabled" 2>/dev/null)")"
       uci -q set "openvpn.${_sec}=openvpn"
       uci -q set "openvpn.${_sec}.enabled=${_en}"
       uci -q set "openvpn.${_sec}.config=${OVPN_DIR}/${_sec}.conf"
     done
     uci -q commit openvpn 2>/dev/null || true
     sync
-    reload_service
+    if [ "$_restart" = 1 ] && [ -x "$INIT_OVPN" ]; then
+      "$INIT_OVPN" restart >/dev/null 2>&1 || true
+    else
+      reload_service
+    fi
     export_uci 1
   else
     case "${cmd%% *}" in

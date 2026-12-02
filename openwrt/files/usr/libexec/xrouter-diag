@@ -14,7 +14,7 @@ vpn_hosts() {
 redact() {
   f=/tmp/xrouter-redact.sed
   cat > "$f" <<'SED'
-s#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]"<>]*#<URL>#g
+s#[a-zA-Z][a-zA-Z0-9+.-]*://(\[[0-9a-fA-F:.]+\][^][:space:]"<>]*|[^][[:space:]"<>]*)#<URL>#g
 /-----BEGIN/,/-----END/{/-----END/!d;s/.*/<已隐去证书或密钥>/;}
 /<(ca|cert|key|tls-auth|tls-crypt|tls-crypt-v2|secret|pkcs12|extra-certs)>/,/<\/(ca|cert|key|tls-auth|tls-crypt|tls-crypt-v2|secret|pkcs12|extra-certs)>/d
 s/(([Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee])?|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Ss][Kk]|private_?key|preshared_?key|auth-user-pass)["']?[[:space:]]*[=:][[:space:]]*)[^[:space:]]+/\1<已隐去>/g

@@ -182,7 +182,9 @@ fn strip_secret_blocks(input: &str) -> String {
 
 /// 按正则隐去网址、密码类键值、`UCI` 密码选项，并把 `[AF_INET]`/`[AF_INET6]` 与 `OpenVPN` 路由查询后的服务器地址换成占位符。
 fn mask_patterns(mut text: String) -> String {
-    if let Ok(re_url) = Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]*"#) {
+    if let Ok(re_url) =
+        Regex::new(r#"[a-zA-Z][a-zA-Z0-9+.-]*://(?:\[[0-9a-fA-F:.]+\][^\s"<>\]]*|[^\s"<>\[\]]*)"#)
+    {
         text = re_url.replace_all(&text, "<URL>").into_owned();
     }
     if let Ok(re_kv) = Regex::new(
