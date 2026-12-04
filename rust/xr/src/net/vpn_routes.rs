@@ -71,9 +71,9 @@ pub(crate) fn is_p2p_iface(name: &str) -> bool {
     name.starts_with("p2p") || name.starts_with("aware")
 }
 
-/// 共享网络（热点、USB 共享等）接口列表：`local_network` 表中出现的 `dev`，排除 `xr0`。
+/// `local_network` 表中出现的本地直连设备列表（含热点、USB 共享与 `p2p*`/`aware*`），排除 `xr0`。
 #[must_use]
-pub(crate) fn tether_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
+pub(crate) fn local_net_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
     let out = ctx.ip(&["route", "show", "table", "local_network"]);
     let mut set = BTreeSet::new();
     for line in out.stdout.lines() {
@@ -88,6 +88,15 @@ pub(crate) fn tether_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
         }
     }
     set.into_iter().collect()
+}
+
+/// 共享网络（热点、USB 共享等）接口列表：`local_network` 表中的设备，排除 `xr0` 与 `p2p*`/`aware*`。
+#[must_use]
+pub(crate) fn tether_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
+    local_net_ifaces(ctx)
+        .into_iter()
+        .filter(|dev| !is_p2p_iface(dev))
+        .collect()
 }
 
 /// `VPN` 路由被拒绝的原因。
@@ -245,7 +254,7 @@ fn busy_nets(ctx: &NetCtx<'_>, up_override: Option<&str>) -> BusyNets {
     if !up.trim().is_empty() {
         ifaces.push(up.trim().to_owned());
     }
-    ifaces.extend(tether_ifaces(ctx));
+    ifaces.extend(local_net_ifaces(ctx));
     for iface in ifaces {
         busy.local.extend(iface_addrs(ctx, &iface));
     }
@@ -519,21 +528,144 @@ pub(crate) fn routes_sync(ctx: &NetCtx<'_>, up_override: Option<&str>) {
     }
 }
 
-/// 补回 `run/routes.active` 中在 97 号表里找不到的路由（被外部删除时）。
-pub(crate) fn routes_reassert(ctx: &NetCtx<'_>) {
-    let Ok(active) = fs::read_to_string(ctx.env.run_dir().join("routes.active")) else {
-        return;
-    };
-    for route_cidr in active
+/// `iproute2` 输出中主机路由（`IPv4` 的 `/32`、`IPv6` 的 `/128`）会省略掩码，返回对应的展示形式。
+fn display_dst(cidr: &str) -> &str {
+    if is_ip6_cidr(cidr) {
+        cidr.strip_suffix("/128").unwrap_or(cidr)
+    } else {
+        cidr.strip_suffix("/32").unwrap_or(cidr)
+    }
+}
+
+/// 路由表输出中是否存在经 `xr0` 下一跳指向 `cidr` 的条目（兼容主机路由省略 `/32` 或 `/128`）。
+fn route_in_table(table_out: &str, cidr: &str) -> bool {
+    let disp = display_dst(cidr);
+    table_out.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let has_dst = tokens
+            .first()
+            .copied()
+            .is_some_and(|dst| dst == cidr || dst == disp);
+        let has_via = tokens.get(1).copied() == Some("via");
+        let has_dev = tokens
+            .windows(2)
+            .any(|pair| matches!(*pair, ["dev", dev] if dev == XR_IF));
+        has_dst && has_via && has_dev
+    })
+}
+
+/// 路由表名等价判断：`ip rule` 可能以 `local_network` 或数字 `97` 展示本地网络表。
+fn table_matches(seen: &str, want: &str) -> bool {
+    seen == want
+        || (seen == "local_network" && want == "97")
+        || (seen == "97" && want == "local_network")
+}
+
+/// `ip rule` 输出中是否存在优先级 `4801`、目的为 `cidr` 且查询 `tbl` 的策略规则（兼容主机路由与 `local_network`/`97` 别名）。
+fn rule4801_present(rules_out: &str, cidr: &str, tbl: &str) -> bool {
+    let disp = display_dst(cidr);
+    rules_out.lines().any(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().copied() != Some("4801:") {
+            return false;
+        }
+        let has_to = tokens
+            .windows(2)
+            .any(|pair| matches!(*pair, ["to", dst] if dst == cidr || dst == disp));
+        let has_tbl = tokens
+            .windows(2)
+            .any(|pair| matches!(*pair, ["lookup", seen] if table_matches(seen, tbl)));
+        has_to && has_tbl
+    })
+}
+
+/// 读取 `run/routes.active` 中的非空路由行。
+fn read_active_routes(ctx: &NetCtx<'_>) -> Vec<String> {
+    fs::read_to_string(ctx.env.run_dir().join("routes.active"))
+        .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|text| !text.is_empty())
-    {
-        let out = ipx(ctx, route_cidr, &["route", "show", "table", "97"]);
-        let needle = format!("{route_cidr} via");
-        if !out.stdout.lines().any(|line| line.starts_with(&needle)) {
-            route_add(ctx, route_cidr);
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 持网络锁补回仍处于 `run/routes.active` 中的缺失路由与 `4801` 规则。
+fn repair_missing_routes(
+    ctx: &NetCtx<'_>,
+    tbl: &str,
+    missing_route: &[String],
+    missing_rule: &[String],
+) {
+    let _lock = crate::net::net_lock(ctx.env);
+    let still_active: BTreeSet<String> = read_active_routes(ctx).into_iter().collect();
+    let mut fixed_routes = Vec::new();
+    let mut fixed_rules = Vec::new();
+    for cidr in missing_route {
+        if still_active.contains(cidr) {
+            route_add(ctx, cidr);
+            fixed_routes.push(cidr.as_str());
         }
+    }
+    for cidr in missing_rule {
+        if still_active.contains(cidr) {
+            ipx_run(
+                ctx,
+                cidr,
+                &["rule", "add", "pref", "4801", "to", cidr, "lookup", tbl],
+            );
+            fixed_rules.push(cidr.as_str());
+        }
+    }
+    if !fixed_routes.is_empty() || !fixed_rules.is_empty() {
+        dlog(
+            ctx.env,
+            ctx.cfg,
+            "vpn",
+            &format!(
+                "补回丢失的 VPN 路由/4801 规则：路由 [{}] 规则 [{}]",
+                fixed_routes.join(" "),
+                fixed_rules.join(" ")
+            ),
+        );
+    }
+}
+
+/// 核对 `run/routes.active` 的路由与 `4801` 规则；`ndc` 与 `fallback` 模式下均可补回被外部删除的项。
+pub(crate) fn routes_reassert(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
+    let active = read_active_routes(ctx);
+    if active.is_empty() {
+        return;
+    }
+    let tbl = ctx.lnt();
+    let rt4 = if active.iter().any(|cidr| !is_ip6_cidr(cidr)) {
+        ctx.ip(&["route", "show", "table", tbl]).stdout
+    } else {
+        String::new()
+    };
+    let rt6 = if active.iter().any(|cidr| is_ip6_cidr(cidr)) {
+        ctx.ip6(&["route", "show", "table", tbl]).stdout
+    } else {
+        String::new()
+    };
+    let mut missing_route = Vec::new();
+    let mut missing_rule = Vec::new();
+    for cidr in &active {
+        let (tbl_out, rule_out) = if is_ip6_cidr(cidr) {
+            (rt6.as_str(), rules6)
+        } else {
+            (rt4.as_str(), rules4)
+        };
+        if !route_in_table(tbl_out, cidr) {
+            missing_route.push(cidr.clone());
+        } else if !rule4801_present(rule_out, cidr, tbl) {
+            missing_rule.push(cidr.clone());
+        } else {
+            // 路由与 4801 规则均已在位，无需补齐
+        }
+    }
+    if !missing_route.is_empty() || !missing_rule.is_empty() {
+        repair_missing_routes(ctx, tbl, &missing_route, &missing_rule);
     }
 }
 

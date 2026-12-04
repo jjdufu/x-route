@@ -486,4 +486,64 @@ echo "enable 504" > "$WL/ctl/host/openvpn.cmd"
 "$WL/libexec/xrouter-vpnsync" apply
 chk 'grep -qx "openvpn restart" "$WL/calls"'
 
+# 13h. 上游切换通知（handle_net_gen）：启动已有 net.gen 不误触；首次从空切换触发；断网（none）只清 conntrack 不重启；恢复时重启 OpenVPN（无 init 脚本回退 SIGHUP）
+NG="$T/ng"; mkdir -p "$NG/bin" "$NG/ctl/host"
+printf '#!/bin/sh\necho "conntrack $*" >> "%s/calls"\n' "$NG" > "$NG/bin/conntrack"
+printf '#!/bin/sh\necho "logger $*" >> "%s/calls"\n' "$NG" > "$NG/bin/logger"
+printf '#!/bin/sh\n[ "$1" = openvpn ] && [ -s "%s/ovpn.pid" ] && cat "%s/ovpn.pid" && exit 0\nexit 1\n' "$NG" "$NG" > "$NG/bin/pidof"
+printf '#!/bin/sh\necho "init-ovpn $*" >> "%s/calls"\n' "$NG" > "$NG/init-ovpn"
+chmod +x "$NG/bin/"* "$NG/init-ovpn"
+sed -n '/# net-gen-begin/,/# net-gen-end/p' "$VPN_INIT" > "$NG/netgen.sh"
+chk 'grep -q "handle_net_gen()" "$NG/netgen.sh" && grep -q "lastnetgen=\"\$(cat \"\${CTL}/host/net.gen\"" "$VPN_INIT"'
+# 启动前已有 net.gen -> 不误触；无文件起步后首次写入真实上游 -> 立即清 conntrack 并重启 OpenVPN；断网 none 只清 conntrack；恢复后再次重启
+echo 9999 > "$NG/ovpn.pid"
+cat > "$NG/run.sh" <<EONG
+CTL="$NG/ctl"
+INIT_OVPN="$NG/init-ovpn"
+. "$NG/netgen.sh"
+echo "1 wlan0" > "\$CTL/host/net.gen"
+lastnetgen="\$(cat "\$CTL/host/net.gen" 2>/dev/null)"
+handle_net_gen
+rm -f "\$CTL/host/net.gen"
+lastnetgen="\$(cat "\$CTL/host/net.gen" 2>/dev/null)"
+echo "1 rmnet_data4" > "\$CTL/host/net.gen"
+handle_net_gen
+echo "2 none" > "\$CTL/host/net.gen"
+handle_net_gen
+echo "3 wlan0" > "\$CTL/host/net.gen"
+handle_net_gen
+EONG
+PATH="$NG/bin:$PATH" sh "$NG/run.sh"
+chk '[ "$(grep -c "^conntrack -F$" "$NG/calls")" = 3 ]'
+chk '[ "$(grep -c "^init-ovpn restart$" "$NG/calls")" = 2 ]'
+chk 'grep -q "上游切换（1 rmnet_data4）" "$NG/calls" && grep -q "上游断开（2 none）" "$NG/calls" && grep -q "上游切换（3 wlan0）" "$NG/calls"'
+# 无 OpenVPN 运行时切网：只清 conntrack，不重启 OpenVPN
+: > "$NG/calls"; : > "$NG/ovpn.pid"
+cat > "$NG/run2.sh" <<EONG
+CTL="$NG/ctl"
+INIT_OVPN="$NG/init-ovpn"
+. "$NG/netgen.sh"
+lastnetgen=""
+echo "4 rmnet_data4" > "\$CTL/host/net.gen"
+handle_net_gen
+EONG
+PATH="$NG/bin:$PATH" sh "$NG/run2.sh"
+chk '[ "$(grep -c "^conntrack -F$" "$NG/calls")" = 1 ] && [ "$(grep -c "^init-ovpn" "$NG/calls")" = 0 ]'
+# 回退路径（无 INIT_OVPN）：发 SIGHUP 打断等待
+( trap 'echo HUP > "'"$NG"'/hup"; exit 0' HUP; i=0; while [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done ) &
+hup_pid=$!
+echo "$hup_pid" > "$NG/ovpn.pid"
+cat > "$NG/run3.sh" <<EONG
+CTL="$NG/ctl"
+INIT_OVPN="$NG/no-such-init"
+. "$NG/netgen.sh"
+lastnetgen="4 rmnet_data4"
+echo "5 wlan0" > "\$CTL/host/net.gen"
+handle_net_gen
+EONG
+PATH="$NG/bin:$PATH" sh "$NG/run3.sh"
+i=0; while [ ! -f "$NG/hup" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
+kill "$hup_pid" 2>/dev/null || true; wait "$hup_pid" 2>/dev/null || true
+chk '[ "$(cat "$NG/hup" 2>/dev/null)" = HUP ]'
+
 if [ "$fail" = 0 ]; then echo "test-guest OK"; else echo "test-guest FAILED"; exit 1; fi

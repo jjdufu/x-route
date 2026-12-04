@@ -32,7 +32,8 @@ use crate::net::ipv6::{
     v6_tether_offload_restore, vm_v6,
 };
 use crate::net::vpn_routes::{
-    is_p2p_iface, routes_clear, routes_file_cksum, routes_reassert, routes_sync, tether_ifaces,
+    is_p2p_iface, local_net_ifaces, routes_clear, routes_file_cksum, routes_reassert, routes_sync,
+    tether_ifaces,
 };
 use crate::out::emit;
 use crate::sys::exec::note_exec_result;
@@ -64,7 +65,7 @@ fn is_cell_iface(name: &str) -> bool {
 }
 
 /// 获取网络操作的进程间锁 `run/.net.lock`（最多等待约 60 秒，持有者进程已退出时接管）。
-fn net_lock(env: &Env) -> PathLock {
+pub(crate) fn net_lock(env: &Env) -> PathLock {
     PathLock::acquire(
         env,
         env.run_dir().join(".net.lock"),
@@ -514,9 +515,9 @@ fn gw_install_v4(ctx: &NetCtx<'_>, outs: &[String], tethers: &[String]) {
 }
 
 /// 安装网关的 `IPv6` 路由表与拦截规则。
-fn gw_install_v6(ctx: &NetCtx<'_>, gateway: &str, outs6: &[String], tethers: &[String]) {
+fn gw_install_v6(ctx: &NetCtx<'_>, gateway: &str, outs6: &[String], local_ifs: &[String]) {
     ctx.ip6_run(&["route", "flush", "table", GW_TABLE]);
-    for dev6 in outs6.iter().chain(tethers.iter()) {
+    for dev6 in outs6.iter().chain(local_ifs.iter()) {
         copy_dev_routes6(ctx, dev6);
     }
     if gateway == "v6" {
@@ -545,12 +546,12 @@ fn gw_install_v6(ctx: &NetCtx<'_>, gateway: &str, outs6: &[String], tethers: &[S
         ctx.ip6_run(&[
             "route", "replace", "default", "dev", XR_IF, "table", REJ6_TABLE,
         ]);
-        for i in tethers {
-            if i == HS_BR {
+        for dev in local_ifs {
+            if dev == HS_BR || is_p2p_iface(dev) {
                 continue;
             }
             ctx.ip6_run(&[
-                "rule", "add", "pref", REJ6_PREF, "iif", i, "lookup", REJ6_TABLE,
+                "rule", "add", "pref", REJ6_PREF, "iif", dev, "lookup", REJ6_TABLE,
             ]);
         }
     }
@@ -558,9 +559,9 @@ fn gw_install_v6(ctx: &NetCtx<'_>, gateway: &str, outs6: &[String], tethers: &[S
 
 /// 安装网关：重建网关路由表（直连路由 + 默认路由经虚拟机），添加全局规则；按形态设置 `IPv6` 默认路由或拦截规则，写 `run/net.gw`。
 fn gw_install(ctx: &NetCtx<'_>, gateway: &str, outs: &[String], outs6: &[String]) {
-    let tethers = tether_ifaces(ctx);
-    gw_install_v4(ctx, outs, &tethers);
-    gw_install_v6(ctx, gateway, outs6, &tethers);
+    let local_ifs = local_net_ifaces(ctx);
+    gw_install_v4(ctx, outs, &local_ifs);
+    gw_install_v6(ctx, gateway, outs6, &local_ifs);
     fsx::write_logged(
         ctx.env,
         ctx.env.run_dir().join("net.gw"),
@@ -810,7 +811,13 @@ fn notify_upstream_switch(ctx: &NetCtx<'_>, up: &str) {
 }
 
 /// 记录上游变更日志、通知连接重置并在非首次同步时触发后台诊断快照。
-fn record_upstream_change(ctx: &NetCtx<'_>, plan: &SyncPlan, old_up: &str, old_outs_raw: &str) {
+fn record_upstream_change(
+    ctx: &NetCtx<'_>,
+    plan: &SyncPlan,
+    old_up: &str,
+    old_outs_raw: &str,
+    had_up_file: bool,
+) {
     let (env, cfg) = (ctx.env, ctx.cfg);
     let up = &plan.up;
     let old_disp = if old_up.is_empty() { "无" } else { old_up };
@@ -836,7 +843,7 @@ fn record_upstream_change(ctx: &NetCtx<'_>, plan: &SyncPlan, old_up: &str, old_o
             "上游变化：{old_disp}({old_outs_show}) -> {new_disp}({outs_disp})，IPv6 出口 {v6_outs_disp}"
         ),
     );
-    if !old_up.is_empty() || !old_outs_raw.trim().is_empty() {
+    if had_up_file || !old_up.is_empty() || !old_outs_raw.trim().is_empty() {
         notify_upstream_switch(ctx, up);
     }
     if !old_up.is_empty() {
@@ -851,6 +858,7 @@ fn follow_upstream(ctx: &NetCtx<'_>, plan: &SyncPlan) {
     let up = &plan.up;
     let up_if_file = run.join("net.up_if");
     let up_out_file = run.join("net.up_out");
+    let had_up_file = up_if_file.is_file();
     let old_up = fs::read_to_string(&up_if_file).unwrap_or_default();
     let old_up_trimmed = old_up.trim();
     let old_outs_raw = fs::read_to_string(&up_out_file).unwrap_or_default();
@@ -859,10 +867,7 @@ fn follow_upstream(ctx: &NetCtx<'_>, plan: &SyncPlan) {
     } else {
         format!("{} ", plan.outs.join(" "))
     };
-    if up == old_up_trimmed
-        && outs_joined == old_outs_raw.trim_end_matches('\n')
-        && up_if_file.is_file()
-    {
+    if up == old_up_trimmed && outs_joined == old_outs_raw.trim_end_matches('\n') && had_up_file {
         return;
     }
     for old_out in old_outs_raw.split_whitespace() {
@@ -877,7 +882,7 @@ fn follow_upstream(ctx: &NetCtx<'_>, plan: &SyncPlan) {
     rules_set(ctx, true, up);
     fsx::write_logged(env, &up_if_file, format!("{up}\n"));
     fsx::write_logged(env, &up_out_file, format!("{outs_joined}\n"));
-    record_upstream_change(ctx, plan, old_up_trimmed, &old_outs_raw);
+    record_upstream_change(ctx, plan, old_up_trimmed, &old_outs_raw, had_up_file);
 }
 
 /// 在 `XR_FWD` 链末尾追加一条 `iptables` 规则（`rule` 为 `-A XR_FWD` 之后的部分）。
@@ -1543,7 +1548,7 @@ fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
     );
 }
 
-/// 补回被外部删除的策略路由：4800（虚拟机网段查本地网络表）、网关接管时的 4802/19100，以及有上游时的 18800/18900。
+/// 补回被外部删除的策略路由：4800（虚拟机网段查本地网络表）、4801（`VPN` 路由及其本地网络表条目）、网关接管时的 4802/19100，以及有上游时的 18800/18900。
 fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
     let tbl = ctx.lnt();
     let rules4 = ctx.ip(&["rule"]).stdout;
@@ -1564,6 +1569,7 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
         &[&to6],
         &["rule", "add", "pref", "4800", "to", net6, "lookup", tbl],
     );
+    routes_reassert(ctx, &rules4, &rules6);
     reassert_gw_rules(ctx, &rules4, &rules6);
     if up.is_empty() {
         return;
@@ -1593,7 +1599,7 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
     }
 }
 
-/// 回退模式（`net.mode` 为 `fallback`）下补回 `table 97` 中虚拟机网段的路由，并重新下发 `VPN` 路由。
+/// 回退模式（`net.mode` 为 `fallback`）下补回 `table 97` 中虚拟机网段的路由。
 fn reassert_fallback(ctx: &NetCtx<'_>, net4: &str, net6: &str) {
     if !fs::read_to_string(ctx.env.run_dir().join("net.mode"))
         .is_ok_and(|text| text.trim() == "fallback")
@@ -1618,7 +1624,6 @@ fn reassert_fallback(ctx: &NetCtx<'_>, net4: &str, net6: &str) {
     {
         ctx.ip6_run(&["route", "replace", net6, "dev", XR_IF, "table", "97"]);
     }
-    routes_reassert(ctx);
 }
 
 /// 每轮补回挂链钩子、流量计数钩子、`MSS` 规则、DNS 劫持钩子与热点规则。
@@ -1844,6 +1849,7 @@ fn clear_net_state(env: &Env) {
     }
     fsx::remove_logged(env, run.join("routes.active"));
     fsx::remove_logged(env, run.join("routes.rejected"));
+    fsx::remove_logged(env, run.join("guest/host/net.gen"));
     fsx::remove_logged(env, run.join("ip_forward.orig"));
     fsx::remove_logged(env, run.join("tether_offload.orig"));
     fsx::remove_logged(env, run.join("net_watch.pid"));

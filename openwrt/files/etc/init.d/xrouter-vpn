@@ -15,6 +15,7 @@ USE_PROCD=1
 EXTRA_COMMANDS="watch_loop"
 
 CTL=/var/run/xrouter
+INIT_OVPN="${XRG_INIT_OVPN:-/etc/init.d/openvpn}"
 
 refresh_routes() { /usr/libexec/xrouter-vpnstat; }
 refresh_clash() { [ -x /usr/libexec/xrouter-clashstat ] && /usr/libexec/xrouter-clashstat; }
@@ -46,8 +47,38 @@ handle_sync_cmd() {
   fi
 }
 
+# net-gen-begin：上游变化（host/net.gen="<序号> <接口|none>"）：
+# 每次变化都清理 conntrack；切到真实上游（非 none）时重启 OpenVPN 立即打断 300s 退避并避免降权配置下 SIGHUP 失败，
+# 断网（none）时不打扰 OpenVPN，避免无网期间把退避间隔推高到 300 秒。
+handle_net_gen() {
+  ng="$(cat "${CTL}/host/net.gen" 2>/dev/null)"
+  if [ -n "$ng" ] && [ "$ng" != "$lastnetgen" ]; then
+    lastnetgen="$ng"
+    if command -v conntrack >/dev/null 2>&1; then conntrack -F >/dev/null 2>&1 || true; fi
+    ng_up="${ng#* }"
+    if [ -n "$ng_up" ] && [ "$ng_up" != "$ng" ] && [ "$ng_up" != none ]; then
+      if pidof openvpn >/dev/null 2>&1; then
+        if [ -x "$INIT_OVPN" ]; then
+          "$INIT_OVPN" restart >/dev/null 2>&1 || true
+        else
+          for p in $(pidof openvpn 2>/dev/null); do
+            kill -HUP "$p" 2>/dev/null || true
+          done
+        fi
+        logger -t xrouter "上游切换（${ng}），已清理 conntrack 并重启隧道立即重连"
+      else
+        logger -t xrouter "上游切换（${ng}），已清理 conntrack"
+      fi
+    else
+      logger -t xrouter "上游断开（${ng}），已清理 conntrack"
+    fi
+  fi
+}
+# net-gen-end
+
 watch_loop() {
-  last=""; last6=""; lastwan=""; lastdiag=""; lasths=""; lastmtu=""; lasttun=""; lasttime=""; lastacct=""; laststats=""; lastbackup=""; lastnetgen=""; lastsync=""
+  last=""; last6=""; lastwan=""; lastdiag=""; lasths=""; lastmtu=""; lasttun=""; lasttime=""; lastacct=""; laststats=""; lastbackup=""; lastsync=""
+  lastnetgen="$(cat "${CTL}/host/net.gen" 2>/dev/null)"
   # 上报热点接管能力与状态（手机侧据此判断系统盘是否支持）
   /usr/libexec/xrouter-hotspot status > "${CTL}/guest/hotspot.tmp" && mv -f "${CTL}/guest/hotspot.tmp" "${CTL}/guest/hotspot"
   while :; do
@@ -94,17 +125,7 @@ watch_loop() {
       XRG_ETH0_CAP="$cap" /usr/libexec/xrouter-tunmtu apply
       [ -x /usr/libexec/xrouter-hotspot ] && /usr/libexec/xrouter-hotspot mtu
     fi
-    ng="$(cat "${CTL}/host/net.gen" 2>/dev/null)"
-    if [ -n "$ng" ] && [ "$ng" != "$lastnetgen" ]; then
-      if [ -n "$lastnetgen" ]; then
-        if command -v conntrack >/dev/null 2>&1; then conntrack -F >/dev/null 2>&1 || true; fi
-        for p in $(pidof openvpn 2>/dev/null); do
-          kill -USR1 "$p" 2>/dev/null || true
-        done
-        logger -t xrouter "上游切换（${ng}），已清理 conntrack 并触发隧道重连"
-      fi
-      lastnetgen="$ng"
-    fi
+    handle_net_gen
     ts="$(tun_sig)"
     if [ "$ts" != "$lasttun" ]; then
       lasttun="$ts"

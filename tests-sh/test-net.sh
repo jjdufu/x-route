@@ -293,10 +293,23 @@ chk '[ "$(cat "$RUN/net.gw")" = v6 ] && ! grep -qx -- "-j XR_OUT6" "$MOCK/hook6.
 # 切回旁路模式：撤掉 XR_DNS、4802 Fake-IP 规则、端口 53 SNAT 与 ! --syn tcp-reset
 : > "$MOCK/calls"; set_kv XR_MODE bypass; $NET sync
 chk 'grep -q "^ip rule del pref 4802$" "$MOCK/calls" && [ ! -f "$MOCK/dns_hook" ] && ! grep -q -- "--dport 53" "$MOCK/XR_NAT" && ! grep -q -- "tcp-reset" "$FWD"'
-# Wi-Fi Direct (p2p0) 不得出现在管理暴露接口中，也不得获放行访问 xr0
+# 两段式上游切换（wlan0 -> 无 -> rmnet_data2）：断网写 none，无 -> 有恢复时也必须再次递增 net.gen（不能停留在 none）
+: > "$MOCK/iprule"; $NET sync
+gen_off="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g_off="${gen_off%% *}"
+chk '[ "$g_off" -gt "$g1" ] && [ "${gen_off#* }" = none ] && [ "$(cat "$RUN/guest/host/net.gen")" = "$gen_off" ]'
+echo "11000:	from all fwmark 0x0/0xffff iif lo lookup rmnet_data2" > "$MOCK/iprule"; $NET sync
+gen_on="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g_on="${gen_on%% *}"
+chk '[ "$g_on" -gt "$g_off" ] && [ "${gen_on#* }" = rmnet_data2 ] && [ "$(cat "$RUN/guest/host/net.gen")" = "$gen_on" ]'
+# Wi-Fi Direct (p2p0) 不得出现在管理暴露接口、全局转发/IPv6 拦截规则中，但 table 233 须保留其直连路由
 set_kv XR_EXPOSE lan
-printf '%s\n' "192.168.43.0/24 dev p2p0 proto static scope link" "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
-$NET sync
-chk '[ "$(cat "$RUN/net.expose_if")" = "wlan1 " ] && ! grep -q -- "-i p2p0 -o xr0 -d" "$FWD"'
+set_kv XR_MODE global
+echo "0" > "$RUN/guest/guest/ipv6"
+echo "192.168.49.0/24 proto kernel scope link src 192.168.49.1" > "$MOCK/devrt.p2p0"
+printf '%s\n' "192.168.49.0/24 dev p2p0 proto static scope link" "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
+: > "$MOCK/calls"; $NET sync
+chk '[ "$(cat "$RUN/net.expose_if")" = "wlan1 " ] && ! grep -q "p2p0" "$FWD" && ! grep -q "p2p0" "$MOCK/XR_FWD6"'
+chk '! grep -q "^ip -6 rule add pref 19060 iif p2p0 " "$MOCK/calls" && grep -q "^ip -6 rule add pref 19060 iif wlan1 lookup 235$" "$MOCK/calls"'
+chk 'grep -q "^ip route replace 192.168.49.0/24 proto kernel scope link src 192.168.49.1 dev p2p0 table 233$" "$MOCK/calls"'
 $NET down
+chk '[ ! -e "$RUN/net.gen" ] && [ ! -e "$RUN/guest/host/net.gen" ]'
 if [ "$fail" = 0 ]; then echo "test-net OK"; else echo "test-net FAILED"; exit 1; fi

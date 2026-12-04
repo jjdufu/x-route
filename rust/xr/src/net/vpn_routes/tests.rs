@@ -10,18 +10,22 @@ use tempfile::TempDir;
 use xr_test_support::{Failure, ensure, ensure_eq, ensure_ok};
 
 use super::{
-    RejectKind, Rejected, guest_routes_file, parse_rejected, rejected_body, routes_check,
-    sync_rejected,
+    RejectKind, Rejected, display_dst, guest_routes_file, local_net_ifaces, parse_rejected,
+    rejected_body, route_in_table, routes_check, routes_reassert, rule4801_present, sync_rejected,
+    tether_ifaces,
 };
 use crate::config::Config;
 use crate::env::Env;
 use crate::log::tests::env_at;
 use crate::net::common::NetCtx;
 
-/// 假 `ip`：`addr show dev X` 读同目录下的 `addr.X`，`route show table local_network` 读 `tether`。
-const FAKE_IP: &str = "#!/bin/sh\nd=$(dirname \"$0\")\ncase \"$*\" in\n  \"-4 -o addr show dev \"*) cat \"$d/addr.$6\" 2>/dev/null ;;\n  \"route show table local_network\") cat \"$d/tether\" 2>/dev/null ;;\nesac\nexit 0\n";
+/// 假 `ip`：查询命令读同目录下对应文件，变更命令追加写入 `calls.log`。
+const FAKE_IP: &str = "#!/bin/sh\nd=$(dirname \"$0\")\ncase \"$*\" in\n  \"\") ;;\n  \"-4 -o addr show dev \"*) cat \"$d/addr.$6\" 2>/dev/null ;;\n  \"-6 -o addr show dev \"*) cat \"$d/addr6.$6\" 2>/dev/null ;;\n  \"route show table local_network\") cat \"$d/tether\" 2>/dev/null ;;\n  \"-6 route show table local_network\") cat \"$d/tether6\" 2>/dev/null ;;\n  \"route show table 97\") cat \"$d/t97\" 2>/dev/null ;;\n  \"-6 route show table 97\") cat \"$d/t97v6\" 2>/dev/null ;;\n  *) echo \"ip $*\" >> \"$d/calls.log\" ;;\nesac\nexit 0\n";
 
-/// 建临时环境：假 `ip`、`run` 与客机路由目录。
+/// 假 `ndc`：记录调用并返回成功响应。
+const FAKE_NDC: &str = "#!/bin/sh\nd=$(dirname \"$0\")\n[ $# -gt 0 ] && echo \"ndc $*\" >> \"$d/calls.log\"\necho \"200 0 ok\"\nexit 0\n";
+
+/// 建临时环境：假 `ip`/`ndc`、`run` 与客机路由目录。
 ///
 /// # Errors
 ///
@@ -37,13 +41,15 @@ fn setup() -> Result<(TempDir, Env), Failure> {
     ] {
         ensure_ok(fs::create_dir_all(&dir), "建目录")?;
     }
-    let ip = env.sysbin.join("ip");
-    ensure_ok(fs::write(&ip, FAKE_IP), "写假 ip")?;
-    ensure_ok(
-        fs::set_permissions(&ip, fs::Permissions::from_mode(0o755)),
-        "chmod 假 ip",
-    )?;
-    wait_exec_ready(&ip)?;
+    for (name, body) in [("ip", FAKE_IP), ("ndc", FAKE_NDC)] {
+        let bin = env.sysbin.join(name);
+        ensure_ok(fs::write(&bin, body), &format!("写假 {name}"))?;
+        ensure_ok(
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)),
+            &format!("chmod 假 {name}"),
+        )?;
+        wait_exec_ready(&bin)?;
+    }
     Ok((tmp, env))
 }
 
@@ -267,5 +273,174 @@ fn sync_rejected_logs_once() -> Result<(), Failure> {
         &after.matches("格式错误 bad").count(),
         &1_usize,
         "格式错误不重复",
+    )
+}
+
+/// `p2p*`/`aware*` 接口保留在 [`local_net_ifaces`]（用于本地网段冲突检测与直连路由），但排除在 [`tether_ifaces`] 之外。
+///
+/// # Errors
+///
+/// 准备文件失败或任一检查不成立时返回 [`Failure`]。
+#[test]
+fn p2p_kept_local_but_excluded_from_tether() -> Result<(), Failure> {
+    let (_tmp, env) = setup()?;
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+    put(
+        &env.sysbin.join("tether"),
+        "192.168.49.0/24 dev p2p0 proto static scope link\n\
+         192.168.55.0/24 dev aware_data0 proto static scope link\n\
+         192.168.43.0/24 dev wlan2 proto static scope link\n\
+         172.29.233.0/24 dev xr0 proto static scope link\n",
+    )?;
+    ensure_eq(
+        &local_net_ifaces(&ctx),
+        &vec![
+            "aware_data0".to_owned(),
+            "p2p0".to_owned(),
+            "wlan2".to_owned(),
+        ],
+        "本地直连接口含 p2p 与 aware",
+    )?;
+    ensure_eq(
+        &tether_ifaces(&ctx),
+        &vec!["wlan2".to_owned()],
+        "共享接口排除 p2p 与 aware",
+    )?;
+
+    put(&guest_routes_file(&ctx), "192.168.49.0/24\n")?;
+    put(
+        &env.sysbin.join("addr.p2p0"),
+        "11: p2p0    inet 192.168.49.1/24 scope global p2p0\n",
+    )?;
+    let check = routes_check(&ctx);
+    ensure(check.valid.is_empty(), "p2p0 同网段路由不经 VPN")?;
+    ensure_eq(
+        &check.rejected,
+        &vec![rej("192.168.49.0/24", RejectKind::Local, "192.168.49.1/24")],
+        "p2p0 归类为本地直连",
+    )
+}
+
+/// 主机路由（`/32`、`/128`）省略掩码展示、精确前缀匹配与 `local_network`/`97` 表名别名。
+///
+/// # Errors
+///
+/// 任一检查不成立时返回 [`Failure`]。
+#[test]
+fn route_and_rule4801_matching_handles_host_routes_and_aliases() -> Result<(), Failure> {
+    ensure_eq(display_dst("10.58.88.2/32"), "10.58.88.2", "IPv4 /32")?;
+    ensure_eq(display_dst("10.58.88.0/24"), "10.58.88.0/24", "IPv4 /24")?;
+    ensure_eq(display_dst("2001:db8::5/128"), "2001:db8::5", "IPv6 /128")?;
+
+    let rt4 = "192.168.50.0/24 via 172.29.233.254 dev xr0 proto static\n\
+               10.58.88.2 via 172.29.233.254 dev xr0 proto static\n\
+               10.58.88.20 via 172.29.233.254 dev xr0 proto static\n\
+               10.9.0.0/24 via 192.168.1.1 dev wlan0 proto static\n";
+    ensure(route_in_table(rt4, "192.168.50.0/24"), "子网存在")?;
+    ensure(route_in_table(rt4, "10.58.88.2/32"), "/32 省略掩码存在")?;
+    ensure(!route_in_table(rt4, "10.58.88.3/32"), "不存在的主机")?;
+    ensure(!route_in_table(rt4, "10.9.0.0/24"), "非 xr0 出口不算在位")?;
+
+    let rt6 = "2001:db8::5 via fd7a:7872:e9::254 dev xr0 metric 1024 pref medium\n";
+    ensure(route_in_table(rt6, "2001:db8::5/128"), "IPv6 /128 存在")?;
+
+    let rules4 = "4800:\tfrom all to 172.29.233.0/24 lookup local_network\n\
+                  4801:\tfrom all to 192.168.50.0/24 lookup local_network\n\
+                  4801:\tfrom all to 10.58.88.2 lookup 97\n\
+                  4801:\tfrom all to 10.58.88.20 lookup local_network\n";
+    ensure(
+        rule4801_present(rules4, "192.168.50.0/24", "local_network"),
+        "子网 4801 在位",
+    )?;
+    ensure(
+        rule4801_present(rules4, "192.168.50.0/24", "97"),
+        "local_network 等价 97",
+    )?;
+    ensure(
+        rule4801_present(rules4, "10.58.88.2/32", "local_network"),
+        "/32 裸 IP 且 97 等价 local_network",
+    )?;
+    ensure(
+        !rule4801_present(rules4, "10.58.88.3/32", "local_network"),
+        "未命中前缀不会误判",
+    )?;
+    ensure(
+        !rule4801_present(rules4, "172.29.233.0/24", "local_network"),
+        "4800 不冒充 4801",
+    )
+}
+
+/// `ndc` 与 `fallback` 模式下均能精确补回缺失的 `VPN` 路由或缺失的 `4801` 规则，且全部在位（含 `/32`、`/128`）时不发任何写命令。
+///
+/// # Errors
+///
+/// 准备文件失败或任一检查不成立时返回 [`Failure`]。
+#[test]
+fn routes_reassert_repairs_ndc_and_fallback_accurately() -> Result<(), Failure> {
+    let (_tmp, env) = setup()?;
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+    let calls_file = env.sysbin.join("calls.log");
+
+    put(&env.run_dir().join("net.mode"), "ndc\n")?;
+    put(
+        &env.run_dir().join("routes.active"),
+        "192.168.50.0/24\n10.58.88.2/32\n2001:db8::5/128\n",
+    )?;
+    put(
+        &env.sysbin.join("tether"),
+        "192.168.50.0/24 via 172.29.233.254 dev xr0 proto static\n\
+         10.58.88.2 via 172.29.233.254 dev xr0 proto static\n",
+    )?;
+    put(
+        &env.sysbin.join("tether6"),
+        "2001:db8::5 via fd7a:7872:e9::254 dev xr0 metric 1024\n",
+    )?;
+    let full_r4 = "4801:\tfrom all to 192.168.50.0/24 lookup local_network\n\
+                   4801:\tfrom all to 10.58.88.2 lookup local_network\n";
+    let full_r6 = "4801:\tfrom all to 2001:db8::5 lookup local_network\n";
+    routes_reassert(&ctx, full_r4, full_r6);
+    ensure(!calls_file.exists(), "路由与 4801 均在位时不触发任何写操作")?;
+
+    // ndc 模式下：192.168.50.0/24 丢路由，10.58.88.2/32 仅丢 4801 规则，2001:db8::5/128 正常
+    put(
+        &env.sysbin.join("tether"),
+        "10.58.88.2 via 172.29.233.254 dev xr0 proto static\n",
+    )?;
+    let partial_r4 = "4801:\tfrom all to 192.168.50.0/24 lookup local_network\n";
+    routes_reassert(&ctx, partial_r4, full_r6);
+    let calls_ndc = fs::read_to_string(&calls_file).unwrap_or_default();
+    ensure(
+        calls_ndc.contains("ndc network route add local xr0 192.168.50.0/24 172.29.233.254"),
+        "ndc 模式补回缺失路由",
+    )?;
+    ensure(
+        calls_ndc.contains("ip rule add pref 4801 to 10.58.88.2/32 lookup local_network"),
+        "仅丢 4801 时只补规则",
+    )?;
+    ensure(
+        !calls_ndc.contains("ndc network route add local xr0 10.58.88.2/32"),
+        "路由在位不重复调 ndc",
+    )?;
+    ensure(
+        !calls_ndc.contains("2001:db8::5"),
+        "正常的 IPv6 /128 路由不受影响",
+    )?;
+
+    // fallback 模式下：table 97 丢路由 -> 补回 table 97 与 4801
+    put(&calls_file, "")?;
+    put(&env.run_dir().join("net.mode"), "fallback\n")?;
+    put(&env.run_dir().join("routes.active"), "10.8.0.0/24\n")?;
+    put(&env.sysbin.join("t97"), "")?;
+    routes_reassert(&ctx, "", "");
+    let calls_fb = fs::read_to_string(&calls_file).unwrap_or_default();
+    ensure(
+        calls_fb.contains("ip route replace 10.8.0.0/24 via 172.29.233.254 dev xr0 table 97"),
+        "fallback 补回 table 97 路由",
+    )?;
+    ensure(
+        calls_fb.contains("ip rule add pref 4801 to 10.8.0.0/24 lookup 97"),
+        "fallback 补回 4801 规则",
     )
 }
