@@ -546,4 +546,75 @@ i=0; while [ ! -f "$NG/hup" ] && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i + 1)); do
 kill "$hup_pid" 2>/dev/null || true; wait "$hup_pid" 2>/dev/null || true
 chk '[ "$(cat "$NG/hup" 2>/dev/null)" = HUP ]'
 
+# 13i. OpenVPN 外层服务器 IP 自动豁免 OpenClash（@localnetwork + 首次/重建清旧 UDP conntrack，绝不上报给手机，停用后自动清理）
+OC="$T/oc"; mkdir -p "$OC/bin" "$OC/ctl/guest" "$OC/sys/tun0" "$OC/tun" "$OC/tmp" "$OC/ovpn" "$OC/proc/4242/fd" "$OC/proc/net"
+echo 1340 > "$OC/sys/tun0/mtu"; echo "tun0" > "$OC/tun/tun0.name"
+printf 'client\nremote 198.51.100.20 1194\nremote 1.vpn.example.com 1194\nremote 192.168.1.1 1194\n' > "$OC/ovpn/a.conf"
+ln -s 'socket:[88888]' "$OC/proc/4242/fd/7"
+# 203.0.113.30 little-endian hex = 1E7100CB (0xCB=203, 0x00=0, 0x71=113, 0x1E=30)
+printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: FEE91DAC:CFF7 1E7100CB:E0A8 01 00000000:00000000 00:00000000 00000000     0        0 88888 2 0 0\n' > "$OC/proc/net/udp"
+cat > "$OC/bin/ip" <<'EOI'
+#!/bin/sh
+case "$*" in
+  "-4 -o addr show dev tun0") echo "5: tun0    inet 10.58.88.10/24 scope global tun0" ;;
+  "-4 route show dev tun0") printf '%s\n' "10.58.88.0/24 proto kernel" "47.94.238.107 via 10.58.88.1" ;;
+esac
+exit 0
+EOI
+cat > "$OC/bin/pidof" <<EOP
+#!/bin/sh
+case "\$1" in
+  clash*) exit 0 ;;
+  openvpn) [ -f "$OC/ovpn.up" ] && { echo 4242; exit 0; } ;;
+esac
+exit 1
+EOP
+cat > "$OC/bin/nft" <<EON
+#!/bin/sh
+echo "nft \$*" >> "$OC/calls"
+case "\$*" in
+  "list set inet fw4 localnetwork") exit 0 ;;
+  "get element inet fw4 localnetwork "*) [ -f "$OC/nft.rebuilt" ] && exit 1; exit 0 ;;
+  "add element inet fw4 localnetwork "*) exit 0 ;;
+  "delete element inet fw4 localnetwork "*) exit 0 ;;
+esac
+exit 0
+EON
+printf '#!/bin/sh\necho "conntrack $*" >> "%s/calls"\n' "$OC" > "$OC/bin/conntrack"
+chmod +x "$OC/bin/"*
+# xrouter-up.sh 写入 trusted_ip 到 <dev>.remote，xrouter-down.sh 清理它
+sed -e "s#/usr/libexec/xrouter-tunmtu#true#g" -e "s#/usr/libexec/xrouter-vpnstat#true#g" -e "s#/var/run/xrouter#$OC/ctl#g" "$ROOT/openwrt/files/etc/openvpn/xrouter-up.sh" > "$OC/up.sh"
+sed -e "s#/usr/libexec/xrouter-tunmtu#true#g" -e "s#/usr/libexec/xrouter-vpnstat#true#g" -e "s#/var/run/xrouter#$OC/ctl#g" -e "s#sleep 1#true#g" "$ROOT/openwrt/files/etc/openvpn/xrouter-down.sh" > "$OC/dn.sh"
+chmod +x "$OC/up.sh" "$OC/dn.sh"
+dev=tun0 trusted_ip=203.0.113.10 XRG_TUN="$OC/tun" sh "$OC/up.sh"
+chk '[ "$(cat "$OC/tun/tun0.remote")" = 203.0.113.10 ]'
+: > "$OC/ovpn.up"
+OC_VS() {
+  XRG_CTL="$OC/ctl" XRG_SYSNET="$OC/sys" XRG_TMP="$OC/tmp" XRG_TUN="$OC/tun" \
+    XRG_OVPN_DIR="$OC/ovpn" XRG_PROC="$OC/proc" PATH="$OC/bin:$PATH" sh "$LX/xrouter-vpnstat"
+}
+# 首次同步：3 个来源的服务器 IP（203.0.113.10 / 198.51.100.20 / 203.0.113.30）+ 隧道内公网路由（47.94.238.107）均加入 @localnetwork；
+# 域名与私网 IP 过滤掉；服务器 IP 绝不写入 guest/openvpn.routes；仅对 3 个服务器 IP 各清一次 UDP conntrack
+OC_VS
+for rip in 203.0.113.10 198.51.100.20 203.0.113.30; do
+  chk 'grep -qx "nft add element inet fw4 localnetwork { '"$rip"' }" "$OC/calls"'
+  chk 'grep -qx "conntrack -D -p udp -d '"$rip"'" "$OC/calls"'
+  chk '! grep -qx "'"$rip"'" "$OC/ctl/guest/openvpn.routes"'
+done
+chk 'grep -qx "nft add element inet fw4 localnetwork { 47.94.238.107 }" "$OC/calls" && ! grep -q "conntrack -D -p udp -d 47.94.238.107" "$OC/calls"'
+chk '! grep -q "1.vpn.example.com" "$OC/calls" && ! grep -q "192.168.1.1" "$OC/calls"'
+# 稳态再次轮询：零写 nft、零清 conntrack
+: > "$OC/calls"; OC_VS
+chk '! grep -q "add element\|conntrack" "$OC/calls"'
+# 模拟 OpenClash 重启清空 @localnetwork（get element 失败）：自动补回全部 IP 并再清一次外层 UDP conntrack
+: > "$OC/calls"; : > "$OC/nft.rebuilt"; OC_VS; rm -f "$OC/nft.rebuilt"
+chk 'grep -qx "nft add element inet fw4 localnetwork { 203.0.113.10 }" "$OC/calls" && grep -qx "conntrack -D -p udp -d 203.0.113.10" "$OC/calls"'
+# OpenVPN 全部停止：down 删 .remote，且 @localnetwork 中的服务器 IP 被清掉
+dev=tun0 XRG_TUN="$OC/tun" sh "$OC/dn.sh"
+chk '[ ! -e "$OC/tun/tun0.remote" ]'
+rm -rf "$OC/sys/tun0" "$OC/ovpn.up"
+: > "$OC/calls"; OC_VS
+chk 'grep -qx "nft delete element inet fw4 localnetwork { 203.0.113.10 }" "$OC/calls" && grep -qx "nft delete element inet fw4 localnetwork { 203.0.113.30 }" "$OC/calls"'
+chk 'grep -qx "net.core.rmem_max=2097152" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.core.wmem_max=2097152" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
+
 if [ "$fail" = 0 ]; then echo "test-guest OK"; else echo "test-guest FAILED"; exit 1; fi

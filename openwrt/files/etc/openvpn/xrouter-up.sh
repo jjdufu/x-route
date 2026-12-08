@@ -10,9 +10,12 @@ fam=4
 [ -n "${trusted_ip6:-}" ] && fam=6
 case "${proto_1:-}" in *6*) fam=6 ;; esac
 p="${p}${fam}"
-mkdir -p /tmp/xrouter-tun
+TUN="${XRG_TUN:-/tmp/xrouter-tun}"
+mkdir -p "$TUN"
 n="${XR_PROFILE:-${XR_INSTANCE:-${INSTANCE:-${config:-}}}}"; n="${n##*/}"; n="${n%.conf}"; n="${n%.ovpn}"; n="${n#xr_}"
-[ -n "$n" ] && echo "$n" > "/tmp/xrouter-tun/${dev}.name"
+[ -n "$n" ] && echo "$n" > "${TUN}/${dev}.name"
+rem="${trusted_ip:-${untrusted_ip:-}}"
+[ -n "$rem" ] && echo "$rem" > "${TUN}/${dev}.remote"
 /usr/libexec/xrouter-tunmtu proto "$dev" "$p" "${tun_mtu:-}"
 /usr/libexec/xrouter-tunmtu apply
 /usr/libexec/xrouter-vpnstat

@@ -9,6 +9,8 @@ CTL="${XRG_CTL:-/var/run/xrouter}"
 SYS="${XRG_SYSNET:-/sys/class/net}"
 TMP="${XRG_TMP:-/tmp/xrouter-vpnstat}"
 TUN="${XRG_TUN:-/tmp/xrouter-tun}"
+OVPN_DIR="${XRG_OVPN_DIR:-/etc/openvpn}"
+PROC="${XRG_PROC:-/proc}"
 ST="${CTL}/guest"
 [ -d "$CTL" ] || ST="${TMP}-guest"
 mkdir -p "$ST" "$TMP"
@@ -26,7 +28,7 @@ routes_of() { # $1=DEV（去重，避免内核直连路由与服务端推送同�
 
 is_public_v4() {
   case "$1" in
-    ''|*:*|0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|198.1[89].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*) return 1 ;;
+    ''|*[!0-9./]*|0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|198.1[89].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*) return 1 ;;
     100.*)
       _o2="${1#100.}"; _o2="${_o2%%.*}"
       case "$_o2" in ''|*[!0-9]*) return 1 ;; esac
@@ -38,12 +40,74 @@ is_public_v4() {
   esac
 }
 
-# OpenClash 的 @localnetwork 默认只豁免私网段；把 OpenVPN 推送的公网路由也同步进去，避免企业公网网关/内网映射 IP 被透明代理劫持
+# 从运行中 openvpn 进程的 /proc/<pid>/fd 与 /proc/net/{udp,tcp} 提取当前直连对端 IPv4（兼容 ovpn-dco 与 DDNS 域名重连）
+openvpn_live_remotes() {
+  _pids="$(pidof openvpn 2>/dev/null)" || return 0
+  [ -n "$_pids" ] || return 0
+  : > "$TMP/ovpn_inodes"
+  for _p in $_pids; do
+    for _fd in "${PROC}/${_p}/fd"/*; do
+      [ -L "$_fd" ] || continue
+      _t="$(readlink "$_fd" 2>/dev/null || true)"
+      case "$_t" in
+        socket:\[*\]) _ino="${_t#socket:\[}"; echo "${_ino%\]}" >> "$TMP/ovpn_inodes" ;;
+      esac
+    done
+  done
+  [ -s "$TMP/ovpn_inodes" ] || return 0
+  for _nf in "${PROC}/net/udp" "${PROC}/net/tcp"; do
+    [ -r "$_nf" ] || continue
+    awk '
+      function h2(s) {
+        return (index("0123456789abcdef", substr(s, 1, 1)) - 1) * 16 + (index("0123456789abcdef", substr(s, 2, 1)) - 1)
+      }
+      NR == FNR { ino[$1] = 1; next }
+      FNR > 1 && ($10 in ino) {
+        split($3, a, ":"); h = tolower(a[1])
+        if (length(h) == 8 && h != "00000000")
+          printf "%d.%d.%d.%d\n", h2(substr(h, 7, 2)), h2(substr(h, 5, 2)), h2(substr(h, 3, 2)), h2(substr(h, 1, 2))
+      }
+    ' "$TMP/ovpn_inodes" "$_nf" 2>/dev/null
+  done
+}
+
+# 收集运行中 OpenVPN 的外层服务器公网 IPv4（仅用于 OpenClash 豁免，绝不上报给手机避免路由环路）
+collect_openclash_remotes() {
+  : > "$TMP/oc_remotes.raw"
+  if [ "$n" -eq 0 ] && ! pidof openvpn >/dev/null 2>&1; then
+    : > "$TMP/oc_remotes"
+    return 0
+  fi
+  for _rf in "${TUN}"/*.remote; do
+    [ -f "$_rf" ] || continue
+    while read -r _ip; do
+      is_public_v4 "$_ip" && echo "$_ip" >> "$TMP/oc_remotes.raw"
+    done < "$_rf"
+  done
+  for _cf in "${OVPN_DIR}"/*.conf "${OVPN_DIR}"/*.ovpn; do
+    [ -f "$_cf" ] || continue
+    awk '$1 == "remote" && $2 != "" { print $2 }' "$_cf" 2>/dev/null | while read -r _ip; do
+      is_public_v4 "$_ip" && echo "$_ip" >> "$TMP/oc_remotes.raw"
+    done
+  done
+  openvpn_live_remotes | while read -r _ip; do
+    is_public_v4 "$_ip" && echo "$_ip" >> "$TMP/oc_remotes.raw"
+  done
+  awk '!seen[$0]++' "$TMP/oc_remotes.raw" > "$TMP/oc_remotes"
+  rm -f "$TMP/oc_remotes.raw"
+}
+
+# OpenClash 的 @localnetwork 默认只豁免私网段；同步 OpenVPN 推送的公网路由及外层 VPN 服务器 IPv4，
+# 避免企业公网网关与 OpenVPN 外层加密 UDP/TCP 隧道被 OpenClash 劫持进用户态 utun 导致丢包降速与重启断流
 sync_openclash_routes() {
-  : > "$TMP/oc_want"
+  collect_openclash_remotes
+  : > "$TMP/oc_want.raw"
   while read -r _rt; do
-    is_public_v4 "$_rt" && echo "$_rt" >> "$TMP/oc_want"
+    is_public_v4 "$_rt" && echo "$_rt" >> "$TMP/oc_want.raw"
   done < "$TMP/routes"
+  cat "$TMP/oc_remotes" >> "$TMP/oc_want.raw"
+  awk 'NF && !seen[$0]++' "$TMP/oc_want.raw" > "$TMP/oc_want"
+  rm -f "$TMP/oc_want.raw"
   if ! pidof clash clash_meta mihomo >/dev/null 2>&1; then
     if [ -s "$TMP/oc_have" ] && nft list set inet fw4 localnetwork >/dev/null 2>&1; then
       while read -r _old; do
@@ -56,7 +120,11 @@ sync_openclash_routes() {
   [ -s "$TMP/oc_want" ] || [ -s "$TMP/oc_have" ] || return 0
   nft list set inet fw4 localnetwork >/dev/null 2>&1 || { rm -f "$TMP/oc_have"; return 0; }
   _first="$(head -n 1 "$TMP/oc_want" 2>/dev/null)"
-  if cmp -s "$TMP/oc_want" "$TMP/oc_have" 2>/dev/null && { [ -z "$_first" ] || nft get element inet fw4 localnetwork "{ $_first }" >/dev/null 2>&1; }; then
+  _rebuilt=0
+  if [ -n "$_first" ] && ! nft get element inet fw4 localnetwork "{ $_first }" >/dev/null 2>&1; then
+    _rebuilt=1
+  fi
+  if [ "$_rebuilt" = 0 ] && cmp -s "$TMP/oc_want" "$TMP/oc_have" 2>/dev/null; then
     return 0
   fi
   if [ -s "$TMP/oc_have" ]; then
@@ -69,6 +137,15 @@ sync_openclash_routes() {
     [ -n "$_new" ] || continue
     nft add element inet fw4 localnetwork "{ $_new }" 2>/dev/null || true
   done < "$TMP/oc_want"
+  # 首次加入外层 VPN 服务器 IP 或 OpenClash 重建集合后，清掉发往该服务器的旧 UDP conntrack，让 ovpn-dco 立即脱离 utun 直出 eth0
+  if [ -s "$TMP/oc_remotes" ] && command -v conntrack >/dev/null 2>&1; then
+    while read -r _rem; do
+      [ -n "$_rem" ] || continue
+      if [ "$_rebuilt" = 1 ] || ! grep -qxF "$_rem" "$TMP/oc_have" 2>/dev/null; then
+        conntrack -D -p udp -d "$_rem" >/dev/null 2>&1 || true
+      fi
+    done < "$TMP/oc_remotes"
+  fi
   cp -f "$TMP/oc_want" "$TMP/oc_have"
 }
 
@@ -84,6 +161,11 @@ for d in "${SYS}"/tun*; do
   [ -n "$r" ] && echo "$r" >> "$TMP/routes.raw"
   echo "${dev}|${name}|${addr}|$(cat "$d/mtu" 2>/dev/null)|$(echo "$r" | tr '\n' ',' | sed 's/,*$//')" >> "$TMP/tunnels"
   [ "$n" = 1 ] && { echo "$addr" > "$TMP/addr"; echo "$dev" > "$TMP/if"; }
+done
+for _rf in "${TUN}"/*.remote; do
+  [ -f "$_rf" ] || continue
+  _rdev="${_rf##*/}"; _rdev="${_rdev%.remote}"
+  [ -d "${SYS}/${_rdev}" ] || rm -f "$_rf"
 done
 awk '!seen[$0]++' "$TMP/routes.raw" > "$TMP/routes"
 rm -f "$TMP/routes.raw"
