@@ -666,7 +666,7 @@ dependencies = [
 
 [[package]]
 name = "xr"
-version = "4.2.5"
+version = "4.2.6"
 dependencies = [
  "chrono",
  "flate2",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "xr-test-support"
-version = "4.2.5"
+version = "4.2.6"
 
 [[package]]
 name = "zip"

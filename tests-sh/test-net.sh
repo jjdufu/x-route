@@ -276,10 +276,15 @@ chk 'grep -qx -- "-j XR_OUT6" "$MOCK/hook6.OUTPUT" && grep -qx -- "-p udp --dpor
 chk 'grep -qx -- "-o rmnet_data2 -d 2000::/3 -m owner --uid-owner 10000-2147483647 -p tcp -j REJECT --reject-with tcp-reset" "$MOCK/XR_OUT6"'
 chk 'grep -qx -- "-o rmnet_data2 -d 2000::/3 -m owner --uid-owner 10000-2147483647 -j REJECT --reject-with icmp6-adm-prohibited" "$MOCK/XR_OUT6"'
 chk 'grep -qx -- "-i xr0 -p tcp ! --syn -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset" "$FWD"'
+chk 'grep -qx -- "-i xr0 -o rmnet_data2 -d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset" "$FWD"'
+chk 'grep -qx -- "-i xr0 -o rmnet_data2 -d 172.16.0.0/12 -p tcp -j REJECT --reject-with tcp-reset" "$FWD"'
+chk 'grep -qx -- "-i xr0 -o rmnet_data2 -d 192.168.0.0/16 -p tcp -j REJECT --reject-with tcp-reset" "$FWD"'
+chk 'grep -qx -- "-i xr0 -o rmnet_data2 -d 192.168.0.0/16 -j REJECT --reject-with icmp-host-unreachable" "$FWD"'
 gen0="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g0="${gen0%% *}"
 echo "11000:	from all fwmark 0x0/0xffff iif lo lookup wlan0" > "$MOCK/iprule"; : > "$MOCK/calls"; $NET sync
 gen1="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g1="${gen1%% *}"
 chk '[ "$g1" -gt "$g0" ] && [ "$(cat "$RUN/guest/host/net.gen")" = "$gen1" ]'
+chk '! grep -q -- "-o wlan0 -d 192.168.0.0/16" "$FWD"'
 # 切网零丢包顺序：新出口 XR_FWD 放行规则必须先于 ip rule 18900 切流生效
 ln_fwd="$(grep -n "^iptables -A XR_FWD -i xr0 -o wlan0 -j ACCEPT$" "$MOCK/calls" | head -n 1 | cut -d: -f1)"
 ln_rul="$(grep -n "^ip rule add pref 18900 iif xr0 lookup wlan0$" "$MOCK/calls" | head -n 1 | cut -d: -f1)"
@@ -293,10 +298,12 @@ chk '[ "$(cat "$RUN/net.gw")" = v6 ] && ! grep -qx -- "-j XR_OUT6" "$MOCK/hook6.
 # 切回旁路模式：撤掉 XR_DNS、4802 Fake-IP 规则、端口 53 SNAT 与 ! --syn tcp-reset
 : > "$MOCK/calls"; set_kv XR_MODE bypass; $NET sync
 chk 'grep -q "^ip rule del pref 4802$" "$MOCK/calls" && [ ! -f "$MOCK/dns_hook" ] && ! grep -q -- "--dport 53" "$MOCK/XR_NAT" && ! grep -q -- "tcp-reset" "$FWD"'
-# 两段式上游切换（wlan0 -> 无 -> rmnet_data2）：断网写 none，无 -> 有恢复时也必须再次递增 net.gen（不能停留在 none）
-: > "$MOCK/iprule"; $NET sync
+# 两段式上游切换（wlan0 -> 无 -> rmnet_data2）：断网写 none 且保留 18800 + 安装 18900 unreachable 防回环；恢复时再次递增 net.gen
+: > "$MOCK/calls"; : > "$MOCK/iprule"; $NET sync
 gen_off="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g_off="${gen_off%% *}"
 chk '[ "$g_off" -gt "$g1" ] && [ "${gen_off#* }" = none ] && [ "$(cat "$RUN/guest/host/net.gen")" = "$gen_off" ]'
+chk 'grep -qx "ip rule add pref 18800 iif xr0 lookup local_network" "$MOCK/calls"'
+chk 'grep -qx "ip rule add pref 18900 iif xr0 unreachable" "$MOCK/calls" && grep -qx "ip -6 rule add pref 18900 iif xr0 unreachable" "$MOCK/calls"'
 echo "11000:	from all fwmark 0x0/0xffff iif lo lookup rmnet_data2" > "$MOCK/iprule"; $NET sync
 gen_on="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g_on="${gen_on%% *}"
 chk '[ "$g_on" -gt "$g_off" ] && [ "${gen_on#* }" = rmnet_data2 ] && [ "$(cat "$RUN/guest/host/net.gen")" = "$gen_on" ]'
@@ -312,4 +319,24 @@ chk '! grep -q "^ip -6 rule add pref 19060 iif p2p0 " "$MOCK/calls" && grep -q "
 chk 'grep -q "^ip route replace 192.168.49.0/24 proto kernel scope link src 192.168.49.1 dev p2p0 table 233$" "$MOCK/calls"'
 $NET down
 chk '[ ! -e "$RUN/net.gen" ] && [ ! -e "$RUN/guest/host/net.gen" ]'
+
+# 宿主机 TCP BBR、4 MiB 套接字缓冲上限与 MTU 黑洞探测自动调优及 down 原样恢复
+mkdir -p "$T/proc/sys/net/core" "$T/proc/sys/net/ipv4" "$T/sysnet/xr0"
+echo "reno cubic bbr" > "$T/proc/sys/net/ipv4/tcp_available_congestion_control"
+echo "cubic" > "$T/proc/sys/net/ipv4/tcp_congestion_control"
+echo "524288" > "$T/proc/sys/net/core/rmem_max"
+echo "524288" > "$T/proc/sys/net/core/wmem_max"
+printf '4096\t131072\t1048576\n' > "$T/proc/sys/net/ipv4/tcp_rmem"
+printf '4096\t65536\t2097152\n' > "$T/proc/sys/net/ipv4/tcp_wmem"
+echo "0" > "$T/proc/sys/net/ipv4/tcp_mtu_probing"
+$NET up
+chk '[ "$(cat "$T/proc/sys/net/ipv4/tcp_congestion_control")" = bbr ]'
+chk '[ "$(cat "$T/proc/sys/net/core/rmem_max")" = 4194304 ] && [ "$(cat "$T/proc/sys/net/core/wmem_max")" = 4194304 ]'
+chk '[ "$(cat "$T/proc/sys/net/ipv4/tcp_rmem")" = "4096 131072 4194304" ] && [ "$(cat "$T/proc/sys/net/ipv4/tcp_wmem")" = "4096 65536 4194304" ]'
+chk '[ "$(cat "$T/proc/sys/net/ipv4/tcp_mtu_probing")" = 1 ]'
+$NET down
+chk '[ "$(cat "$T/proc/sys/net/ipv4/tcp_congestion_control")" = cubic ]'
+chk '[ "$(cat "$T/proc/sys/net/core/rmem_max")" = 524288 ] && [ "$(cat "$T/proc/sys/net/core/wmem_max")" = 524288 ]'
+chk '[ "$(cat "$T/proc/sys/net/ipv4/tcp_rmem")" = "4096	131072	1048576" ] && [ "$(cat "$T/proc/sys/net/ipv4/tcp_wmem")" = "4096	65536	2097152" ]'
+chk '[ "$(cat "$T/proc/sys/net/ipv4/tcp_mtu_probing")" = 0 ] && ! ls "$RUN"/*.orig >/dev/null 2>&1'
 if [ "$fail" = 0 ]; then echo "test-net OK"; else echo "test-net FAILED"; exit 1; fi

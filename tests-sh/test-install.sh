@@ -108,9 +108,14 @@ done
 # 撤销后以 dumpsys 核对，仍在则重试
 chk '[ "$(grep -c "app_process -Djava.class.path=$T/live/bin/xrnotify.jar /system/bin --nice-name=xrnotify-cancel com.xrouter.notify.Main cancel" "$MOCK/calls")" -eq 2 ]'
 for p in 4800 4801 18800 18900 19050 19060 19100; do chk 'grep -qx "ip -6 rule del pref $p" "$MOCK/calls" && grep -qx "ip rule del pref $p" "$MOCK/calls"'; done
-# 再次卸载：目录已空、工具缺失也不应非 0
-MODDIR="$T/live" sh "$T/live/uninstall.sh"
-chk '[ $? -eq 0 ]'
+# 再次卸载：目录已空、工具缺失也不应非 0；纯 shell 兜底路径恢复宿主 TCP 调优原值
+mkdir -p "$XR_DATA/run" "$T/proc/sys/net/ipv4" "$T/proc/sys/net/core"
+echo "bbr" > "$T/proc/sys/net/ipv4/tcp_congestion_control"
+echo "4194304" > "$T/proc/sys/net/core/rmem_max"
+echo "cubic" > "$XR_DATA/run/tcp_cc.orig"
+echo "524288" > "$XR_DATA/run/rmem_max.orig"
+XR_UNINSTALL_SH_ONLY=1 XR_PROC="$T/proc" XR_SYSBIN="$ROOT/tests-sh/mock/net" MODDIR="$T/live" sh "$T/live/uninstall.sh" >/dev/null 2>&1
+chk '[ $? -eq 0 ] && [ "$(cat "$T/proc/sys/net/ipv4/tcp_congestion_control")" = cubic ] && [ "$(cat "$T/proc/sys/net/core/rmem_max")" = 524288 ]'
 
 [ "$fail" = 0 ] && echo "test-install OK"
 [ "$fail" = 0 ] || cat "$T/install.log"

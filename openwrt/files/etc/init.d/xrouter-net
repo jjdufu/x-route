@@ -63,12 +63,28 @@ U
   # 单臂 NAT：发往默认网关、目的不是本网段的流量伪装成 .254，回程才能再进虚拟机。
   # 只匹配 eth0（出隧道的伪装由 vpn 区 masq 负责）。IPv6 同构（伪装成 ::254）。
   net6=""; [ -n "$ip6" ] && net6="${ip6%%::*}::/64"
-  mkdir -p /etc/nftables.d
+  nft_dir="${XRG_NFT_DIR:-/etc/nftables.d}"
+  mkdir -p "$nft_dir"
   {
     echo "chain xrouter_onelink {"
     echo "  type nat hook postrouting priority 110;"
     echo "  oifname \"eth0\" ip daddr != ${net}.0/24 masquerade"
     [ -n "$net6" ] && echo "  oifname \"eth0\" ip6 daddr != ${net6} masquerade"
     echo "}"
-  } > /etc/nftables.d/xrouter-onelink.nft
+  } > "${nft_dir}/xrouter-onelink.nft"
+
+  # 未命中任何隧道（tun*）而从 eth0 折返出 eth0 的私网 / CGNAT / ULA 目的包立即回 TCP RST / ICMP 不可达，
+  # 避免应用（如飞牛相册探测对端 Docker 网桥等未路由候选内网 IP）落入上游 WAN 黑洞等待数秒超时；
+  # 手机直连局域网已由安卓 table 233 直出物理网卡（不进 eth0），热点设备（iifname eth1）仍可正常访问上游局域网。
+  net6_ula="${net6:-fd7a:7872:e9::/64}"
+  {
+    echo "chain xrouter_priv_guard {"
+    echo "  type filter hook forward priority filter - 1; policy accept;"
+    echo "  ct state { established, related } accept"
+    echo "  iifname \"eth0\" oifname \"eth0\" ip daddr != ${net}.0/24 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } meta l4proto tcp reject with tcp reset"
+    echo "  iifname \"eth0\" oifname \"eth0\" ip daddr != ${net}.0/24 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } reject"
+    echo "  iifname \"eth0\" oifname \"eth0\" ip6 daddr != ${net6_ula} ip6 daddr fc00::/7 meta l4proto tcp reject with tcp reset"
+    echo "  iifname \"eth0\" oifname \"eth0\" ip6 daddr != ${net6_ula} ip6 daddr fc00::/7 reject"
+    echo "}"
+  } > "${nft_dir}/xrouter-priv-guard.nft"
 }

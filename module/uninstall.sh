@@ -83,6 +83,23 @@ if [ -f "${RUN}/tether_offload.orig" ]; then
   [ "$_s" != 1 ] && ndc tether offload enable >/dev/null 2>&1
   [ -n "$_p" ] && setprop persist.net.tethering.offload "$_p" >/dev/null 2>&1
 fi
+PROC="${XR_PROC:-/proc}"
+for _pair in \
+  "ip_forward.orig:sys/net/ipv4/ip_forward" \
+  "tcp_cc.orig:sys/net/ipv4/tcp_congestion_control" \
+  "rmem_max.orig:sys/net/core/rmem_max" \
+  "wmem_max.orig:sys/net/core/wmem_max" \
+  "tcp_rmem.orig:sys/net/ipv4/tcp_rmem" \
+  "tcp_wmem.orig:sys/net/ipv4/tcp_wmem" \
+  "tcp_mtu_probing.orig:sys/net/ipv4/tcp_mtu_probing"; do
+  _of="${RUN}/${_pair%%:*}"
+  _sp="${PROC}/${_pair#*:}"
+  if [ -f "$_of" ]; then
+    _ov="$(cat "$_of" 2>/dev/null)"
+    [ -n "$_ov" ] && { printf '%s\n' "$_ov" > "$_sp"; } 2>/dev/null
+    rm -f "$_of" 2>/dev/null
+  fi
+done
 # 流量统计链（只计数）：先摘 INPUT/OUTPUT 钩子，再清空删除
 for t in "${IPT}" "${IP6T}"; do
   for c in XR_ACCT XR_ACCT6; do

@@ -616,5 +616,25 @@ rm -rf "$OC/sys/tun0" "$OC/ovpn.up"
 : > "$OC/calls"; OC_VS
 chk 'grep -qx "nft delete element inet fw4 localnetwork { 203.0.113.10 }" "$OC/calls" && grep -qx "nft delete element inet fw4 localnetwork { 203.0.113.30 }" "$OC/calls"'
 chk 'grep -qx "net.core.rmem_max=2097152" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.core.wmem_max=2097152" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
+chk 'grep -qx "net.ipv4.tcp_rmem=4096 131072 4194304" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.ipv4.tcp_wmem=4096 65536 4194304" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.ipv4.tcp_mtu_probing=1" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
+chk 'grep -qx "sndbuf 2097152" "$WL/ovpn/xr_home.conf" && grep -qx "rcvbuf 2097152" "$WL/ovpn/xr_home.conf" && grep -qx "txqueuelen 1000" "$WL/ovpn/xr_home.conf"'
+
+# 14. xrouter-net 生成单臂 NAT 与未路由私网/CGNAT/ULA 折返快速拒绝规则（xrouter-priv-guard.nft）
+XN="$T/xn"; mkdir -p "$XN/bin" "$XN/nft.d"
+printf 'console=ttyS0 xr.ip=172.29.233.254/24 xr.gw=172.29.233.1 xr.dns=223.5.5.5 xr.ip6=fd7a:7872:e9::254/64 xr.gw6=fd7a:7872:e9::1\n' > "$XN/cmdline"
+printf '#!/bin/sh\nexit 0\n' > "$XN/bin/uci"
+printf '#!/bin/sh\nexit 0\n' > "$XN/bin/resize2fs"
+chmod +x "$XN/bin/uci" "$XN/bin/resize2fs"
+sed -e "s#/proc/cmdline#$XN/cmdline#g" "$ROOT/openwrt/files/etc/init.d/xrouter-net" > "$XN/xrouter-net.sh"
+(
+  PATH="$XN/bin:$PATH"
+  XRG_NFT_DIR="$XN/nft.d"
+  . "$XN/xrouter-net.sh"
+  start
+)
+chk '[ -s "$XN/nft.d/xrouter-onelink.nft" ] && [ -s "$XN/nft.d/xrouter-priv-guard.nft" ]'
+chk 'grep -q "chain xrouter_priv_guard {" "$XN/nft.d/xrouter-priv-guard.nft"'
+chk 'grep -q "iifname \"eth0\" oifname \"eth0\" ip daddr != 172.29.233.0/24 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } meta l4proto tcp reject with tcp reset" "$XN/nft.d/xrouter-priv-guard.nft"'
+chk 'grep -q "iifname \"eth0\" oifname \"eth0\" ip6 daddr != fd7a:7872:e9::/64 ip6 daddr fc00::/7 meta l4proto tcp reject with tcp reset" "$XN/nft.d/xrouter-priv-guard.nft"'
 
 if [ "$fail" = 0 ]; then echo "test-guest OK"; else echo "test-guest FAILED"; exit 1; fi

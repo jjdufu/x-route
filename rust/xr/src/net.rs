@@ -5,6 +5,7 @@
 pub mod common;
 pub(crate) mod hotspot;
 pub(crate) mod ipv6;
+pub(crate) mod tune;
 pub mod vpn_routes;
 
 use std::collections::BTreeSet;
@@ -31,6 +32,7 @@ use crate::net::ipv6::{
     v6_nft_setup, v6_nft_sync, v6_nft_teardown, v6_proxy_remove, v6_proxy_sync, v6_src_fingerprint,
     v6_tether_offload_restore, vm_v6,
 };
+use crate::net::tune::{restore_host_tcp, tune_host_tcp};
 use crate::net::vpn_routes::{
     is_p2p_iface, local_net_ifaces, routes_clear, routes_file_cksum, routes_reassert, routes_sync,
     tether_ifaces,
@@ -581,23 +583,33 @@ fn gw_remove(ctx: &NetCtx<'_>) {
     fsx::remove_logged(ctx.env, ctx.env.run_dir().join("net.gw"));
 }
 
-/// 重建 `xr0` 入站的策略路由：先删优先级 18800、18900 的旧规则，上游存在时加回"查本地网络表"和"查上游表"两条。
+/// 重建 `xr0` 入站的策略路由：先删优先级 `18800`、`18900` 的旧规则，始终保留 `18800` 查本地网络表；
+/// 有上游时 `18900` 查上游表，无上游时 `18900` 设 `unreachable`，防止落入 `19100`（`table 233 -> xr0`）形成自回环洪水。
 fn rules_set(ctx: &NetCtx<'_>, use_v6: bool, up: &str) {
     let run_ip = |args: &[&str]| {
         if use_v6 { ctx.ip6(args) } else { ctx.ip(args) }
     };
     while run_ip(&["rule", "del", "pref", "18800"]).success() {}
     while run_ip(&["rule", "del", "pref", "18900"]).success() {}
-    if up.is_empty() {
-        return;
-    }
     let tbl = ctx.lnt();
     note_exec_result(&run_ip(&[
         "rule", "add", "pref", "18800", "iif", XR_IF, "lookup", tbl,
     ]));
-    note_exec_result(&run_ip(&[
-        "rule", "add", "pref", "18900", "iif", XR_IF, "lookup", up,
-    ]));
+    if up.is_empty() {
+        note_exec_result(&run_ip(&[
+            "rule",
+            "add",
+            "pref",
+            "18900",
+            "iif",
+            XR_IF,
+            "unreachable",
+        ]));
+    } else {
+        note_exec_result(&run_ip(&[
+            "rule", "add", "pref", "18900", "iif", XR_IF, "lookup", up,
+        ]));
+    }
 }
 
 /// 在 `XR_FWD6` 链末尾追加一条 `ip6tables` 规则（`rule` 为 `-A XR_FWD6` 之后的部分）。
@@ -957,7 +969,54 @@ fn reject_orphan_tcp(ctx: &NetCtx<'_>) {
     }
 }
 
-/// 重建 `XR_FWD` 链：计数跳转、已建立连接、拒绝非 SYN 的孤儿新包、`xr0` 到出口、例外接口、网关模式下共享网络与 `xr0` 互通，末尾丢弃其余进出 `xr0` 的流量。
+/// 全局网关模式下拒绝从 `xr0` 经蜂窝网卡发往 `RFC 1918` 私网网段的未路由流量（`TCP` 回 `tcp-reset`，其余回 `icmp-host-unreachable`，不支持 `REJECT` 时回退 `DROP`）。
+fn reject_cell_rfc1918(ctx: &NetCtx<'_>, out_if: &str) {
+    for cidr in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+        let tcp_ok = ctx
+            .ipt(&[
+                "-A",
+                "XR_FWD",
+                "-i",
+                XR_IF,
+                "-o",
+                out_if,
+                "-d",
+                cidr,
+                "-p",
+                "tcp",
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "tcp-reset",
+            ])
+            .success();
+        if !tcp_ok {
+            ipt_fwd(ctx, &["-i", XR_IF, "-o", out_if, "-d", cidr, "-j", "DROP"]);
+            continue;
+        }
+        let icmp_ok = ctx
+            .ipt(&[
+                "-A",
+                "XR_FWD",
+                "-i",
+                XR_IF,
+                "-o",
+                out_if,
+                "-d",
+                cidr,
+                "-j",
+                "REJECT",
+                "--reject-with",
+                "icmp-host-unreachable",
+            ])
+            .success();
+        if !icmp_ok {
+            ipt_fwd(ctx, &["-i", XR_IF, "-o", out_if, "-d", cidr, "-j", "DROP"]);
+        }
+    }
+}
+
+/// 重建 `XR_FWD` 链：计数跳转、已建立连接、拒绝非 SYN 的孤儿新包、`xr0` 到出口（蜂窝出口拦截未路由私网包）、例外接口、网关模式下共享网络与 `xr0` 互通，末尾丢弃其余进出 `xr0` 的流量。
 fn apply_forward_rules(ctx: &NetCtx<'_>, outs: &[String], ex: &[String], net4: &str) {
     ctx.ipt_run(&["-F", "XR_FWD"]);
     if acct_present(ctx) {
@@ -973,14 +1032,18 @@ fn apply_forward_rules(ctx: &NetCtx<'_>, outs: &[String], ex: &[String], net4: &
     ];
     ipt_fwd(ctx, &[&["-o", XR_IF][..], &est[..]].concat());
     ipt_fwd(ctx, &[&["-i", XR_IF][..], &est[..]].concat());
-    if want_gateway(ctx) {
+    let gw_on = want_gateway(ctx);
+    if gw_on {
         reject_orphan_tcp(ctx);
     }
     for fwd_out in outs {
+        if gw_on && is_cell_iface(fwd_out) {
+            reject_cell_rfc1918(ctx, fwd_out);
+        }
         ipt_fwd(ctx, &["-i", XR_IF, "-o", fwd_out, "-j", "ACCEPT"]);
     }
     fwd_rules_ex(ctx, outs, ex, net4);
-    if want_gateway(ctx) {
+    if gw_on {
         for i in tether_ifaces(ctx) {
             ipt_fwd(ctx, &["-i", &i, "-o", XR_IF, "-j", "ACCEPT"]);
             ipt_fwd(ctx, &["-i", XR_IF, "-o", &i, "-j", "ACCEPT"]);
@@ -1398,6 +1461,7 @@ pub(crate) fn up(env: &Env) -> i32 {
         return 1;
     };
     register_local(&ctx);
+    tune_host_tcp(&ctx);
     create_chains(&ctx);
     fsx::remove_logged(env, run.join("net.up_if"));
 
@@ -1548,7 +1612,45 @@ fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
     );
 }
 
-/// 补回被外部删除的策略路由：4800（虚拟机网段查本地网络表）、4801（`VPN` 路由及其本地网络表条目）、网关接管时的 4802/19100，以及有上游时的 18800/18900。
+/// 补回 `xr0` 入站的 `18800`（查本地网络表）与 `18900`（有上游时查上游表，无上游时 `unreachable` 防回环）。
+fn reassert_xr0_rules(ctx: &NetCtx<'_>, tbl: &str, up: &str) {
+    let iif = format!("iif {XR_IF}");
+    let lookup_tbl = format!("lookup {tbl}");
+    let lookup_up = format!("lookup {up}");
+    for use_v6 in [false, true] {
+        let rules_out = if use_v6 {
+            ctx.ip6(&["rule"]).stdout
+        } else {
+            ctx.ip(&["rule"]).stdout
+        };
+        ensure_rule(
+            ctx,
+            use_v6,
+            &rules_out,
+            &[&iif, &lookup_tbl],
+            &["rule", "add", "pref", "18800", "iif", XR_IF, "lookup", tbl],
+        );
+        if up.is_empty() {
+            ensure_rule(
+                ctx,
+                use_v6,
+                &rules_out,
+                &[&iif, "unreachable"],
+                &["rule", "add", "pref", "18900", "iif", XR_IF, "unreachable"],
+            );
+        } else {
+            ensure_rule(
+                ctx,
+                use_v6,
+                &rules_out,
+                &[&iif, &lookup_up],
+                &["rule", "add", "pref", "18900", "iif", XR_IF, "lookup", up],
+            );
+        }
+    }
+}
+
+/// 补回被外部删除的策略路由：4800（虚拟机网段查本地网络表）、4801（`VPN` 路由及其本地网络表条目）、网关接管时的 4802/19100，以及 `xr0` 入站的 18800/18900。
 fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
     let tbl = ctx.lnt();
     let rules4 = ctx.ip(&["rule"]).stdout;
@@ -1571,32 +1673,7 @@ fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
     );
     routes_reassert(ctx, &rules4, &rules6);
     reassert_gw_rules(ctx, &rules4, &rules6);
-    if up.is_empty() {
-        return;
-    }
-    let iif = format!("iif {XR_IF}");
-    let lookup_up = format!("lookup {up}");
-    for use_v6 in [false, true] {
-        let rules_out = if use_v6 {
-            ctx.ip6(&["rule"]).stdout
-        } else {
-            ctx.ip(&["rule"]).stdout
-        };
-        ensure_rule(
-            ctx,
-            use_v6,
-            &rules_out,
-            &[&iif],
-            &["rule", "add", "pref", "18800", "iif", XR_IF, "lookup", tbl],
-        );
-        ensure_rule(
-            ctx,
-            use_v6,
-            &rules_out,
-            &[&iif, &lookup_up],
-            &["rule", "add", "pref", "18900", "iif", XR_IF, "lookup", up],
-        );
-    }
+    reassert_xr0_rules(ctx, tbl, up);
 }
 
 /// 回退模式（`net.mode` 为 `fallback`）下补回 `table 97` 中虚拟机网段的路由。
@@ -1815,7 +1892,7 @@ fn drop_v6_chains(ctx: &NetCtx<'_>) {
     ctx.ip6t_run(&["-t", "nat", "-X", "XR_NAT6"]);
 }
 
-/// 关闭 `ndc` 转发、恢复 `ip_forward` 原值，撤销本地网络登记、`table 97` 路由并删除 `xr0`。
+/// 关闭 `ndc` 转发、恢复 `ip_forward` 与宿主 `TCP` 调优原值，撤销本地网络登记、`table 97` 路由并删除 `xr0`。
 fn remove_local(ctx: &NetCtx<'_>) {
     let env = ctx.env;
     let run = env.run_dir();
@@ -1825,6 +1902,7 @@ fn remove_local(ctx: &NetCtx<'_>) {
         let value = fs::read_to_string(&orig_fwd).unwrap_or_default();
         ctx.sysw_run(&env.proc_dir.join("sys/net/ipv4/ip_forward"), value.trim());
     }
+    restore_host_tcp(ctx);
     let net4 = format!("{}.0/24", ctx.cfg.net_prefix());
     let net6 = format!("{XR_NET6}::/64");
     ctx.ndc_run(&["network", "route", "remove", "local", XR_IF, &net4]);
@@ -1835,7 +1913,7 @@ fn remove_local(ctx: &NetCtx<'_>) {
     ctx.ip_run(&["link", "del", XR_IF]);
 }
 
-/// 删除 `run/net.*`、`routes.active`、`ip_forward.orig`、`tether_offload.orig` 与 `net_watch.pid`。
+/// 删除 `run/net.*`、`routes.active`、内核参数 `.orig` 备份与 `net_watch.pid`。
 fn clear_net_state(env: &Env) {
     let run = env.run_dir();
     if let Ok(entries) = fs::read_dir(&run) {
@@ -1847,12 +1925,22 @@ fn clear_net_state(env: &Env) {
             }
         }
     }
-    fsx::remove_logged(env, run.join("routes.active"));
-    fsx::remove_logged(env, run.join("routes.rejected"));
-    fsx::remove_logged(env, run.join("guest/host/net.gen"));
-    fsx::remove_logged(env, run.join("ip_forward.orig"));
-    fsx::remove_logged(env, run.join("tether_offload.orig"));
-    fsx::remove_logged(env, run.join("net_watch.pid"));
+    for name in [
+        "routes.active",
+        "routes.rejected",
+        "guest/host/net.gen",
+        "ip_forward.orig",
+        "tether_offload.orig",
+        "tcp_cc.orig",
+        "rmem_max.orig",
+        "wmem_max.orig",
+        "tcp_rmem.orig",
+        "tcp_wmem.orig",
+        "tcp_mtu_probing.orig",
+        "net_watch.pid",
+    ] {
+        fsx::remove_logged(env, run.join(name));
+    }
 }
 
 /// `xr net down`：停止对账循环，全程持锁拆除网关、`IPv6` 代理、路由、链与 `xr0`，清理 `run/net.*` 状态文件；返回退出码。

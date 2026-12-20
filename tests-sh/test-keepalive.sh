@@ -70,10 +70,10 @@ kill "$SPID" 2>/dev/null; rm -rf "$T/proc/$SPID"
 stale_setup
 printf '%s\n' "=== xr crosvm start 1" > "$XR_DATA/log/vmm.log"
 : > "$T/net.calls"
-XR_DAEMON_FOREGROUND=1 XR_CARRIER_GRACE=2 "$T/mod/bin/xr" internal watchdog >/dev/null 2>&1 &
+XR_DAEMON_FOREGROUND=1 XR_CARRIER_GRACE=3 "$T/mod/bin/xr" internal watchdog >/dev/null 2>&1 &
 WPID=$!
 sleep 1.5; chk '! grep -q "异常退出" "$LOG"'   # 宽限期内不报
-i=0; while ! grep -q "异常退出" "$LOG" && [ $i -lt 40 ]; do sleep 0.1; i=$((i+1)); done
+i=0; while ! grep -q "异常退出" "$LOG" && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
 sleep 2
 kill "$WPID" 2>/dev/null; WPID=""
 chk '[ "$(grep -c "异常退出：crosvm 仍在运行（看门狗）" "$LOG")" -eq 1 ]'

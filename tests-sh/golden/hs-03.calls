@@ -22,6 +22,12 @@ iptables -A XR_FWD -j XR_ACCT
 iptables -A XR_FWD -o xr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A XR_FWD -i xr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A XR_FWD -i xr0 -p tcp ! --syn -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 10.0.0.0/8 -j REJECT --reject-with icmp-host-unreachable
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 172.16.0.0/12 -p tcp -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 172.16.0.0/12 -j REJECT --reject-with icmp-host-unreachable
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 192.168.0.0/16 -p tcp -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 192.168.0.0/16 -j REJECT --reject-with icmp-host-unreachable
 iptables -A XR_FWD -i xr0 -o rmnet_data2 -j ACCEPT
 iptables -A XR_FWD -i wlan1 -o xr0 -d 172.29.233.0/24 -j ACCEPT
 iptables -A XR_FWD -i rmnet_data2 -o xr0 -j DROP
@@ -171,6 +177,12 @@ iptables -A XR_FWD -j XR_ACCT
 iptables -A XR_FWD -o xr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A XR_FWD -i xr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A XR_FWD -i xr0 -p tcp ! --syn -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 10.0.0.0/8 -p tcp -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 10.0.0.0/8 -j REJECT --reject-with icmp-host-unreachable
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 172.16.0.0/12 -p tcp -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 172.16.0.0/12 -j REJECT --reject-with icmp-host-unreachable
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 192.168.0.0/16 -p tcp -j REJECT --reject-with tcp-reset
+iptables -A XR_FWD -i xr0 -o rmnet_data2 -d 192.168.0.0/16 -j REJECT --reject-with icmp-host-unreachable
 iptables -A XR_FWD -i xr0 -o rmnet_data2 -j ACCEPT
 iptables -A XR_FWD -i wlan1 -o xr0 -d 172.29.233.0/24 -j ACCEPT
 iptables -A XR_FWD -i rmnet_data2 -o xr0 -j DROP

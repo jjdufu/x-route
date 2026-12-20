@@ -65,9 +65,9 @@ write_ovpn_conf() { # $1=实例名 $2=源ovpn $3=配置ID（多配置模式）
       echo "down /etc/openvpn/xrouter-down.sh"
       echo "route-up /etc/openvpn/xrouter-up.sh"
     fi
-    grep -qE '^[[:space:]]*sndbuf[[:space:]]' "$_src" || echo "sndbuf 524288"
-    grep -qE '^[[:space:]]*rcvbuf[[:space:]]' "$_src" || echo "rcvbuf 524288"
-    grep -qE '^[[:space:]]*txqueuelen[[:space:]]' "$_src" || echo "txqueuelen 500"
+    grep -qE '^[[:space:]]*sndbuf[[:space:]]' "$_src" || echo "sndbuf 2097152"
+    grep -qE '^[[:space:]]*rcvbuf[[:space:]]' "$_src" || echo "rcvbuf 2097152"
+    grep -qE '^[[:space:]]*txqueuelen[[:space:]]' "$_src" || echo "txqueuelen 1000"
   } > "${OVPN_DIR}/${_sec}.conf"
 }
 
