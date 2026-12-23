@@ -319,6 +319,10 @@ fn diag_iptables(out: &mut String, iptables_bin: &Path, ip6t_bin: &Path) {
         &["-w", "-nvxL", "XR_FWD"],
         &["-w", "-t", "nat", "-S", "POSTROUTING"],
         &["-w", "-t", "nat", "-S", "XR_NAT"],
+        &["-w", "-t", "nat", "-nvxL", "XR_NAT"],
+        &["-w", "-t", "nat", "-S", "OUTPUT"],
+        &["-w", "-t", "nat", "-nvxL", "XR_DNS"],
+        &["-w", "-t", "mangle", "-nvxL", "XR_MSS"],
         &["-w", "-S", "OUTPUT"],
         &["-w", "-S", "XR_HS"],
     ] {
@@ -336,6 +340,8 @@ fn diag_iptables(out: &mut String, iptables_bin: &Path, ip6t_bin: &Path) {
         &["-w", "-S", "XR_FWD6"],
         &["-w", "-nvxL", "XR_FWD6"],
         &["-w", "-S", "OUTPUT"],
+        &["-w", "-nvxL", "XR_OUT6"],
+        &["-w", "-t", "mangle", "-nvxL", "XR_MSS"],
         &["-w", "-S", "XR_HS6"],
     ] {
         dsec(out, &format!("{ip6t_s} {}", args.join(" ")), ip6t_bin, args);
@@ -360,12 +366,14 @@ fn diag_bridges(out: &mut String, env: &Env) {
     out.push('\n');
 }
 
-/// 快照的"sysctl"一节：转发开关，以及本模块接口、上游与热点接口的 `IPv6` 参数。
+/// 快照的"sysctl"一节：转发开关、连接跟踪计数，以及本模块接口、上游与热点接口的 `IPv6` 参数。
 fn diag_sysctl(out: &mut String, env: &Env, up: &str) {
     out.push_str("## sysctl\n");
     for path in [
         "/proc/sys/net/ipv4/ip_forward",
         "/proc/sys/net/ipv6/conf/all/forwarding",
+        "/proc/sys/net/netfilter/nf_conntrack_count",
+        "/proc/sys/net/netfilter/nf_conntrack_max",
     ] {
         let val = fs::read_to_string(path).unwrap_or_default();
         let key = path.strip_prefix("/proc/sys/").unwrap_or(path);
@@ -509,7 +517,61 @@ fn diag_run_state(out: &mut String, env: &Env) {
     out.push('\n');
 }
 
-/// 手机网络快照：路由规则与路由表、`iptables`/`ip6tables` 规则、接口与无线状态等命令输出。
+/// 读取 `proc_base/<pid>/<file>` 并去掉首尾空白，换行合并为逗号；读不到或为空时返回 `"-"`。
+fn read_proc_field(env: &Env, pid: &str, file: &str) -> String {
+    let raw = fs::read_to_string(env.proc_base.join(pid).join(file)).unwrap_or_default();
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        "-".to_owned()
+    } else {
+        lines.join(",")
+    }
+}
+
+/// 把单个虚拟机进程的 `cgroup`、`cpuset` 与 `oom_score_adj` 摘要写入 `out`。
+fn push_vm_proc_line(out: &mut String, env: &Env, pid: &str, role: &str) {
+    let comm = read_proc_field(env, pid, "comm");
+    let cgroup = read_proc_field(env, pid, "cgroup");
+    let cpuset = read_proc_field(env, pid, "cpuset");
+    let oom = read_proc_field(env, pid, "oom_score_adj");
+    out.push_str("pid=");
+    out.push_str(pid);
+    out.push_str(" role=");
+    out.push_str(role);
+    out.push_str(" comm=");
+    out.push_str(&comm);
+    out.push_str(" cgroup=");
+    out.push_str(&cgroup);
+    out.push_str(" cpuset=");
+    out.push_str(&cpuset);
+    out.push_str(" oom=");
+    out.push_str(&oom);
+    out.push('\n');
+}
+
+/// 快照的"虚拟机进程"一节：输出 `crosvm` 主进程及其仍在运行的后代进程的 `cgroup`、`cpuset` 与 `oom_score_adj`。
+fn diag_vm_procs(out: &mut String, env: &Env) {
+    out.push_str("## 虚拟机进程\n");
+    let pid_raw = fs::read_to_string(env.run_dir().join("crosvm.pid")).unwrap_or_default();
+    let trimmed = pid_raw.trim();
+    if trimmed.is_empty() || !crate::sys::is_pid_running(env, trimmed) {
+        out.push_str("crosvm=未运行\n\n");
+        return;
+    }
+    push_vm_proc_line(out, env, trimmed, "main");
+    for child in crate::sys::descendant_pids(env, trimmed) {
+        if crate::sys::is_pid_running(env, &child) {
+            push_vm_proc_line(out, env, &child, "child");
+        }
+    }
+    out.push('\n');
+}
+
+/// 手机网络快照：路由规则与路由表、`iptables`/`ip6tables` 规则、接口与无线状态、虚拟机进程状态等。
 #[must_use]
 pub fn phone(env: &Env) -> String {
     let mut out = String::new();
@@ -533,6 +595,7 @@ pub fn phone(env: &Env) -> String {
     diag_hotspot(&mut out, env, &wifi_bin);
     diag_dns(&mut out);
     diag_run_state(&mut out, env);
+    diag_vm_procs(&mut out, env);
     out
 }
 

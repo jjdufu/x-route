@@ -29,46 +29,35 @@ use crate::vm::run_net_hook;
 #[cfg(test)]
 mod tests;
 
-/// 把进程移到系统 cgroup（v2 根或 `system`，失败时 v1 `uid_0`），写入各后台 cpuset/stune 组，并把 OOM 分数设为 -1000。
+/// 把进程移出应用 cgroup（v2 优先根组、其次 `system`，失败退 `uid_0`；传统控制器按优先级只写首个可用非 `background` 节点），并把 OOM 分数设为 -1000。
 ///
 /// 进程不在运行时返回 false。
 #[must_use]
 pub(crate) fn cgroup_escape(env: &Env, pid: &str) -> bool {
-    let trimmed = pid.trim();
-    if trimmed.is_empty() || !is_pid_running(env, trimmed) {
-        return false;
-    }
-    let root = &env.cgroup_root;
-    let mut v2_ok = false;
-    for procs_file in [root.join("cgroup.procs"), root.join("system/cgroup.procs")] {
-        if fs::write(&procs_file, format!("{trimmed}\n")).is_ok() {
-            v2_ok = true;
-        }
-    }
-    if !v2_ok {
-        let uid0 = root.join("uid_0/cgroup.procs");
-        fsx::write_logged(env, &uid0, format!("{trimmed}\n"));
-    }
-    for name in [
-        "/dev/memcg/system/cgroup.procs",
-        "/dev/cpuset/system-background/cgroup.procs",
-        "/dev/cpuset/system-background/tasks",
-        "/dev/cpuset/background/cgroup.procs",
-        "/dev/cpuset/background/tasks",
-        "/dev/stune/background/cgroup.procs",
-        "/dev/stune/background/tasks",
-    ] {
-        let path = Path::new(name);
-        if path.exists() {
-            fsx::write_logged(env, path, format!("{trimmed}\n"));
-        }
-    }
-    let oom = env.proc_base.join(trimmed).join("oom_score_adj");
-    fsx::write_logged(env, oom, "-1000\n");
-    true
+    sys::cgroup_escape(env, pid)
 }
 
-/// 对本进程和 `run/` 下记录的仍在运行的各后台进程（`crosvm`、对账循环、看守、看门狗、守护进程、通知器）执行 [`cgroup_escape`]，已退出的残留 `PID` 跳过。
+/// 若 `pid_file` 记录的进程仍在运行则执行 [`cgroup_escape`]；`include_descendants` 为 true 时一并迁移其仍在运行的后代进程。
+fn escape_pid_file(env: &Env, pid_file: &Path, include_descendants: bool) {
+    let Ok(pid_text) = fs::read_to_string(pid_file) else {
+        return;
+    };
+    let trimmed = pid_text.trim();
+    if trimmed.is_empty() || !is_pid_running(env, trimmed) {
+        return;
+    }
+    note_ok(env, "cgroup_escape", cgroup_escape(env, trimmed));
+    if !include_descendants {
+        return;
+    }
+    for child in sys::descendant_pids(env, trimmed) {
+        if is_pid_running(env, &child) {
+            note_ok(env, "cgroup_escape", cgroup_escape(env, &child));
+        }
+    }
+}
+
+/// 对本进程和 `run/` 下记录的仍在运行的各后台进程（`crosvm` 及其后代进程、对账循环、看守、看门狗、守护进程、通知器）执行 [`cgroup_escape`]，已退出的残留 `PID` 跳过。
 pub(crate) fn cgroup_escape_tree(env: &Env, self_pid: u32) {
     note_ok(
         env,
@@ -84,12 +73,7 @@ pub(crate) fn cgroup_escape_tree(env: &Env, self_pid: u32) {
         "daemon.pid",
         "notifier.pid",
     ] {
-        if let Ok(pid_text) = fs::read_to_string(run.join(name)) {
-            let trimmed = pid_text.trim();
-            if !trimmed.is_empty() && is_pid_running(env, trimmed) {
-                note_ok(env, "cgroup_escape", cgroup_escape(env, trimmed));
-            }
-        }
+        escape_pid_file(env, &run.join(name), name == "crosvm.pid");
     }
 }
 

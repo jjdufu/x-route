@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use xr_test_support::{Failure, ensure, ensure_eq, ensure_ne, ensure_ok};
 
-use super::{MuxState, run_clash_mux, status};
+use super::{MuxState, close_connections_async, run_clash_mux, status};
 use crate::env::Env;
 
 /// 从通道收一行并解析为 JSON。
@@ -954,4 +954,77 @@ fn guest_ws_close_unregisters() -> Result<(), Failure> {
         "登记已清",
     )?;
     ensure(client_ws(&state, 1)?.is_empty(), "客户端名下已清")
+}
+
+/// 接收一条切网 RPC 请求、把 `(method, path)` 发出并回写指定状态码；读到 EOF 或发送失败返回 false。
+fn handle_one_switch_req(
+    br: &mut BufReader<UnixStream>,
+    tx: &mpsc::Sender<(String, String)>,
+    status_code: u16,
+) -> bool {
+    let mut raw = String::new();
+    if br.read_line(&mut raw).ok().unwrap_or(0) == 0 {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return false;
+    };
+    let method = val
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let path = val
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if tx.send((method, path)).is_err() {
+        return false;
+    }
+    let reply = format!("{{\"ok\":true,\"status\":{status_code}}}\n");
+    br.get_mut().write_all(reply.as_bytes()).is_ok() && br.get_mut().flush().is_ok()
+}
+
+/// 切网后台清理先发 `POST /cache/dns/flush` 再发 `DELETE /connections`；即便旧内核返回 404 也不影响后续断连。
+///
+/// # Errors
+///
+/// 监听套接字创建失败、超时或请求顺序不符时返回错误。
+#[test]
+fn close_connections_async_flushes_dns_then_closes() -> Result<(), Failure> {
+    let tmp = ensure_ok(TempDir::new(), "临时目录")?;
+    let mut env = Env::from_process();
+    env.xr_data = tmp.path().join("data");
+    ensure_ok(fs::create_dir_all(env.run_dir()), "建 run 目录")?;
+    let listener = ensure_ok(
+        UnixListener::bind(env.run_dir().join("clash-rpc.sock")),
+        "绑定 clash-rpc.sock",
+    )?;
+    let (tx, rx) = mpsc::channel::<(String, String)>();
+    let srv = thread::spawn(move || {
+        let Ok((stream, _addr)) = listener.accept() else {
+            return;
+        };
+        let mut br = BufReader::new(stream);
+        for status_code in [404_u16, 204_u16] {
+            if !handle_one_switch_req(&mut br, &tx, status_code) {
+                break;
+            }
+        }
+    });
+    close_connections_async(&env);
+    let first = ensure_ok(rx.recv_timeout(Duration::from_secs(2)), "收到首条请求")?;
+    let second = ensure_ok(rx.recv_timeout(Duration::from_secs(2)), "收到第二条请求")?;
+    ensure_ok(srv.join().map_err(|_panic| "线程异常"), "服务端结束")?;
+    ensure_eq(
+        &first,
+        &("POST".to_owned(), "/cache/dns/flush".to_owned()),
+        "先清 DNS 缓存",
+    )?;
+    ensure_eq(
+        &second,
+        &("DELETE".to_owned(), "/connections".to_owned()),
+        "再关活动连接",
+    )
 }

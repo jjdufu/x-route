@@ -48,6 +48,18 @@ SED
   echo "## DHCP 租约"; cat /tmp/dhcp.leases 2>/dev/null; echo
   s ubus call dhcp ipv6leases
   s ps w
+  echo "## 内存与连接跟踪"
+  free -m 2>/dev/null || free 2>/dev/null || grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
+  _ct_cnt="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null)"
+  _ct_max="$(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null)"
+  [ -n "${_ct_cnt}${_ct_max}" ] && echo "nf_conntrack=${_ct_cnt:-?}/${_ct_max:-?}"
+  if command -v ss >/dev/null 2>&1; then
+    ss -s 2>/dev/null
+  else
+    netstat -ant 2>/dev/null | awk 'NR>2{c[$6]++} END{for(k in c) printf "tcp_%s=%d\n", k, c[k]}' | sort
+    echo "udp_sockets=$(netstat -anu 2>/dev/null | awk 'NR>2{n++} END{print n+0}')"
+  fi
+  echo
   echo "## 监听端口"
   netstat -ltn 2>/dev/null | awk 'NR>2{print $4}' | sort -u
   ip -6 addr show dev br-lan 2>/dev/null | grep -E 'tentative|dadfailed' || echo "无 tentative/dadfailed 地址"
@@ -71,7 +83,7 @@ SED
     /etc/init.d/openclash enabled && echo "开机启用" || echo "开机未启用"
     pidof clash mihomo >/dev/null 2>&1 && echo "内核运行中" || echo "内核未运行"
     uci -q show openclash.config | grep -E '\.(enable|operation_mode|en_mode|proxy_mode|lan_interface_name|ipv6_enable|enable_redirect_dns|dns_hijack)='
-    tail -n 50 /tmp/openclash.log 2>/dev/null
+    tail -n 200 /tmp/openclash.log 2>/dev/null
     echo
   fi
   s /usr/libexec/xrouter-ipv6 state

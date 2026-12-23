@@ -177,3 +177,150 @@ fn held_lock_is_forced_after_timeout() -> Result<(), Failure> {
     drop(first);
     ensure(!Path::new(&lock_path).exists(), "全部释放后锁文件不残留")
 }
+
+/// 在 `base/rel` 创建空文件（含父目录）。
+///
+/// # Errors
+///
+/// 创建目录或文件失败时返回 [`Failure`]。
+fn touch_rel(base: &Path, rel: &str) -> Result<(), Failure> {
+    let target = base.join(rel);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|_io_err| Failure::new("建目录"))?;
+    }
+    fs::write(&target, "").map_err(|_io_err| Failure::new("写空文件"))
+}
+
+/// 传统控制器与 v2 根组：按优先级只写首个可用节点，绝不写入 `background`。
+///
+/// # Errors
+///
+/// 目录准备或断言不满足时返回 [`Failure`]。
+#[test]
+fn escape_pid_prefers_unrestricted_and_skips_background() -> Result<(), Failure> {
+    let tmp = TempDir::new().map_err(|_io_err| Failure::new("临时目录"))?;
+    let mut env = env_at(&tmp.path().join("data"));
+    env.proc_base = tmp.path().join("proc");
+    env.cgroup_root = tmp.path().join("cg");
+    let dev = tmp.path().join("dev");
+    touch_rel(&env.proc_base, "1234/oom_score_adj")?;
+    for rel in ["cgroup.procs", "system/cgroup.procs", "uid_0/cgroup.procs"] {
+        touch_rel(&env.cgroup_root, rel)?;
+    }
+    for rel in [
+        "memcg/system/cgroup.procs",
+        "cpuset/cgroup.procs",
+        "cpuset/foreground/cgroup.procs",
+        "cpuset/system-background/cgroup.procs",
+        "cpuset/background/cgroup.procs",
+        "stune/cgroup.procs",
+        "stune/foreground/cgroup.procs",
+        "stune/background/cgroup.procs",
+    ] {
+        touch_rel(&dev, rel)?;
+    }
+    super::escape_pid_with_dev(&env, "1234", &dev);
+    let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+    ensure(
+        read(&env.cgroup_root.join("cgroup.procs")) == "1234\n",
+        "写入 v2 根组",
+    )?;
+    ensure(
+        read(&env.cgroup_root.join("system/cgroup.procs")).is_empty(),
+        "根组成功时不覆写 system",
+    )?;
+    ensure(
+        read(&dev.join("cpuset/cgroup.procs")) == "1234\n",
+        "写入 cpuset 根组",
+    )?;
+    ensure(
+        read(&dev.join("cpuset/foreground/cgroup.procs")).is_empty(),
+        "cpuset 根组成功时不覆写 foreground",
+    )?;
+    ensure(
+        read(&dev.join("cpuset/background/cgroup.procs")).is_empty(),
+        "绝不写入 cpuset/background",
+    )?;
+    ensure(
+        read(&dev.join("stune/cgroup.procs")) == "1234\n",
+        "写入 stune 根组",
+    )?;
+    ensure(
+        read(&dev.join("stune/background/cgroup.procs")).is_empty(),
+        "绝不写入 stune/background",
+    )?;
+    ensure(
+        read(&env.proc_base.join("1234/oom_score_adj")) == "-1000\n",
+        "写入 OOM 分数",
+    )
+}
+
+/// 当仅存在 `background` 节点时，不得把进程降级到 `cpuset/background` 或 `stune/background`。
+///
+/// # Errors
+///
+/// 目录准备或断言不满足时返回 [`Failure`]。
+#[test]
+fn escape_pid_never_falls_back_to_background() -> Result<(), Failure> {
+    let tmp = TempDir::new().map_err(|_io_err| Failure::new("临时目录"))?;
+    let mut env = env_at(&tmp.path().join("data"));
+    env.proc_base = tmp.path().join("proc");
+    env.cgroup_root = tmp.path().join("cg");
+    let dev = tmp.path().join("dev");
+    touch_rel(&env.proc_base, "1234/oom_score_adj")?;
+    touch_rel(&dev, "cpuset/background/cgroup.procs")?;
+    touch_rel(&dev, "stune/background/cgroup.procs")?;
+    super::escape_pid_with_dev(&env, "1234", &dev);
+    ensure(
+        fs::read_to_string(dev.join("cpuset/background/cgroup.procs"))
+            .unwrap_or_default()
+            .is_empty(),
+        "不退化到 cpuset/background",
+    )?;
+    ensure(
+        fs::read_to_string(dev.join("stune/background/cgroup.procs"))
+            .unwrap_or_default()
+            .is_empty(),
+        "不退化到 stune/background",
+    )
+}
+
+/// `descendant_pids` 支持 `task/*/children` 与无该节点时回退扫描 `*/stat`（跳过僵尸进程）。
+///
+/// # Errors
+///
+/// 目录准备或断言不满足时返回 [`Failure`]。
+#[test]
+fn descendant_pids_via_task_and_stat_fallback() -> Result<(), Failure> {
+    let tmp = TempDir::new().map_err(|_io_err| Failure::new("临时目录"))?;
+    let mut env = env_at(&tmp.path().join("data"));
+    env.proc_base = tmp.path().join("proc_task");
+    fs::create_dir_all(env.proc_base.join("100/task/100")).map_err(|_io_err| Failure::new("建"))?;
+    fs::create_dir_all(env.proc_base.join("200/task/200")).map_err(|_io_err| Failure::new("建"))?;
+    fs::write(env.proc_base.join("100/task/100/children"), "200 201\n")
+        .map_err(|_io_err| Failure::new("写"))?;
+    fs::write(env.proc_base.join("200/task/200/children"), "300\n")
+        .map_err(|_io_err| Failure::new("写"))?;
+    let via_task = super::descendant_pids(&env, "100");
+    ensure(
+        via_task == vec!["200".to_owned(), "201".to_owned(), "300".to_owned()],
+        &format!("task/children 递归：{via_task:?}"),
+    )?;
+
+    env.proc_base = tmp.path().join("proc_stat");
+    for (pid, stat) in [
+        ("100", "100 (crosvm) S 1 100 100 0 0\n"),
+        ("200", "200 (crosvm (net)) S 100 100 100 0 0\n"),
+        ("201", "201 (zombie) Z 100 100 100 0 0\n"),
+        ("300", "300 (helper) S 200 100 100 0 0\n"),
+    ] {
+        let dir = env.proc_base.join(pid);
+        fs::create_dir_all(&dir).map_err(|_io_err| Failure::new("建"))?;
+        fs::write(dir.join("stat"), stat).map_err(|_io_err| Failure::new("写"))?;
+    }
+    let via_stat = super::descendant_pids(&env, "100");
+    ensure(
+        via_stat == vec!["200".to_owned(), "300".to_owned()],
+        &format!("stat 兜底跳过僵尸：{via_stat:?}"),
+    )
+}

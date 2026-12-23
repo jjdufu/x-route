@@ -124,6 +124,14 @@ t_srv = Thread.new do
         auth = hdr[/^Authorization:\s*(.+)$/i, 1].to_s.strip
         body = JSON.generate(version: "mihomo-test", auth: auth)
         s.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\n\r\n#{body}")
+      elsif first.start_with?("POST /cache/dns/flush")
+        auth = hdr[/^Authorization:\s*(.+)$/i, 1].to_s.strip
+        clen = hdr[/^Content-Length:\s*(.+)$/i, 1].to_s.strip
+        if auth == "Bearer topsecret" && clen == "0"
+          s.write("HTTP/1.1 204 No Content\r\n\r\n")
+        else
+          s.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        end
       elsif first.start_with?("GET /ws")
         key = hdr[/^Sec-WebSocket-Key:\s*(.+)$/i, 1].to_s.strip
         acc = [Digest::SHA1.digest("#{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")].pack("m0")
@@ -170,6 +178,10 @@ IO.popen(env, ["ruby", clashd], "r+") do |io|
   r4 = JSON.parse(io.gets)
   body4 = JSON.parse(r4["body_b64"].unpack1("m0"))
   abort("req proxy failed: #{r4} #{body4}") unless r4["status"] == 200 && body4["auth"] == "Bearer topsecret"
+
+  io.puts(JSON.generate(id: 41, op: "req", method: "POST", path: "/cache/dns/flush"))
+  r41 = JSON.parse(io.gets)
+  abort("dns flush proxy failed: #{r41}") unless r41["ok"] && r41["status"] == 204
 
   io.puts(JSON.generate(id: 5, op: "ws_open", ws_id: "w1", path: "/ws?token=xrouter-internal"))
   got = []
@@ -227,10 +239,16 @@ cat > "$T/diagbin/netstat" <<'EON'
 #!/bin/sh
 printf '%s\n' "Active Internet connections" "Proto Recv-Q Send-Q Local Foreign State" "tcp 0 0 172.29.233.254:22 0.0.0.0:* LISTEN" "tcp 0 0 :::80 :::* LISTEN"
 EON
+cat > "$T/diagbin/ss" <<'EON'
+#!/bin/sh
+printf '%s\n' "Total: 42" "TCP:   12 (estab 5, closed 1, orphaned 0, timewait 1)"
+EON
 chmod +x "$T/diagbin/"*
 PATH="$T/diagbin:$PATH" sh "$LX/xrouter-diag" > "$T/diag.out" 2>&1
 chk 'grep -q "^## nft 规则（terse" "$T/diag.out" && grep -q "jump xr_fwd" "$T/diag.out" && ! grep -q "elements" "$T/diag.out"'
 chk 'grep -qx "inet fw4 oc_v4 3" "$T/diag.out"'
+chk 'grep -qx "## 内存与连接跟踪" "$T/diag.out" && grep -q "Total: 42" "$T/diag.out"'
+chk 'grep -q "tail -n 200 /tmp/openclash.log" "$LX/xrouter-diag"'
 chk 'grep -qx "## 监听端口" "$T/diag.out" && grep -qx "172.29.233.254:22" "$T/diag.out" && grep -qx ":::80" "$T/diag.out" && grep -q "无 tentative/dadfailed 地址" "$T/diag.out"'
 chk '! grep -q "## nft（前 400 行）" "$T/diag.out"'
 

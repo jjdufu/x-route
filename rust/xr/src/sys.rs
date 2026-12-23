@@ -6,6 +6,7 @@ pub(crate) mod spawn;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -309,9 +310,19 @@ fn write_if_exists(path: &Path, text: &str) -> Option<std::io::Result<()>> {
     )
 }
 
-/// 写入已存在的控制文件；文件不存在或写入失败时返回 false。
-fn write_existing(path: &Path, text: &str) -> bool {
-    matches!(write_if_exists(path, text), Some(Ok(())))
+/// 按优先级依次写入首个存在的控制文件，首次写入成功即停止；若存在但全部失败，记录最后一次错误。
+fn write_first_existing(env: &Env, paths: &[PathBuf], text: &str) {
+    let mut last_err: Option<(&Path, std::io::Error)> = None;
+    for path in paths {
+        match write_if_exists(path, text) {
+            None => {}
+            Some(Ok(())) => return,
+            Some(Err(err)) => last_err = Some((path.as_path(), err)),
+        }
+    }
+    if let Some((path, err)) = last_err {
+        fsx::record_failure(env, "write", path, &err);
+    }
 }
 
 /// 尽力写入已存在的控制文件：文件不存在时跳过（不同内核的节点不同，属正常情况）；
@@ -380,28 +391,142 @@ pub fn cgroup_escape(env: &Env, pid_str: &str) -> bool {
 
 /// 把已确认在运行的进程移出应用 cgroup，并调低其 OOM 优先级。
 fn escape_pid(env: &Env, trimmed: &str) {
+    escape_pid_with_dev(env, trimmed, Path::new("/dev"));
+}
+
+/// 把已确认在运行的进程移出应用 cgroup（v2 优先根组、其次 `system`，失败再退 `uid_0`；
+/// `dev_root` 下各传统控制器按优先级只写首个可用节点，绝不降级到 `background`），并把 OOM 分数设为 -1000。
+fn escape_pid_with_dev(env: &Env, trimmed: &str, dev_root: &Path) {
     let line = format!("{trimmed}\n");
-    let mut v2_ok = false;
-    for rel in ["cgroup.procs", "system/cgroup.procs"] {
-        if write_existing(&env.cgroup_root.join(rel), &line) {
-            v2_ok = true;
-        }
-    }
-    if !v2_ok {
-        let uid0 = env.cgroup_root.join("uid_0/cgroup.procs");
-        write_existing_logged(env, &uid0, &line);
-    }
-    for legacy in [
-        "/dev/memcg/system/cgroup.procs",
-        "/dev/cpuset/system-background/cgroup.procs",
-        "/dev/cpuset/system-background/tasks",
-        "/dev/cpuset/background/cgroup.procs",
-        "/dev/cpuset/background/tasks",
-        "/dev/stune/background/cgroup.procs",
-        "/dev/stune/background/tasks",
-    ] {
-        write_existing_logged(env, Path::new(legacy), &line);
-    }
+    write_first_existing(
+        env,
+        &[
+            env.cgroup_root.join("cgroup.procs"),
+            env.cgroup_root.join("system/cgroup.procs"),
+            env.cgroup_root.join("uid_0/cgroup.procs"),
+        ],
+        &line,
+    );
+    write_first_existing(env, &[dev_root.join("memcg/system/cgroup.procs")], &line);
+    write_first_existing(
+        env,
+        &[
+            dev_root.join("cpuset/cgroup.procs"),
+            dev_root.join("cpuset/foreground/cgroup.procs"),
+            dev_root.join("cpuset/system-background/cgroup.procs"),
+        ],
+        &line,
+    );
+    write_first_existing(
+        env,
+        &[
+            dev_root.join("stune/cgroup.procs"),
+            dev_root.join("stune/foreground/cgroup.procs"),
+        ],
+        &line,
+    );
     let oom_path = env.proc_base.join(trimmed).join("oom_score_adj");
     write_existing_logged(env, &oom_path, "-1000\n");
+}
+
+/// 从 `/proc/<pid>/stat` 内容提取父进程 PID；进程处于僵尸或已死状态时返回 `None`。
+fn parse_stat_ppid(stat_content: &str) -> Option<&str> {
+    let (_, after_comm) = stat_content.rsplit_once(')')?;
+    let mut fields = after_comm.split_ascii_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    fields
+        .next()
+        .filter(|ppid| !ppid.is_empty() && ppid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// 读取 `proc_base/<pid>/task/*/children` 中的直接子进程 PID；内核未提供 `children` 节点时返回 `None`。
+fn direct_children_via_task(proc_base: &Path, pid: &str) -> Option<Vec<String>> {
+    let entries = fs::read_dir(proc_base.join(pid).join("task")).ok()?;
+    let mut found_node = false;
+    let mut out = Vec::new();
+    for ent in entries.flatten() {
+        let Ok(text) = fs::read_to_string(ent.path().join("children")) else {
+            continue;
+        };
+        found_node = true;
+        for tok in text.split_ascii_whitespace() {
+            if !tok.is_empty() && tok.bytes().all(|byte| byte.is_ascii_digit()) {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+    found_node.then_some(out)
+}
+
+/// 扫描 `proc_base/<pid>/stat` 构建"父进程 PID -> 直接子进程列表"映射（供无 `task/*/children` 的内核兜底）。
+fn ppid_children_map(proc_base: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(proc_base) else {
+        return map;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(stat) = fs::read_to_string(ent.path().join("stat"))
+            && let Some(ppid) = parse_stat_ppid(&stat)
+        {
+            map.entry(ppid.to_owned()).or_default().push(name);
+        }
+    }
+    map
+}
+
+/// 把候选后代 PID 登记到集合与队列中，排除根进程、已见项并限制总数不超过 64。
+fn enqueue_descendants(
+    root: &str,
+    candidates: Vec<String>,
+    found: &mut BTreeSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    for pid in candidates {
+        if found.len() >= 64 {
+            break;
+        }
+        if pid != root && found.insert(pid.clone()) {
+            queue.push_back(pid);
+        }
+    }
+}
+
+/// 收集 `root_pid` 的所有后代进程 PID（不含自身，按字典序去重，最多 64 个）。
+///
+/// 优先读 `proc_base/<pid>/task/*/children`；若内核未提供该节点则退回扫描 `proc_base/*/stat`。
+#[must_use]
+pub(crate) fn descendant_pids(env: &Env, root_pid: &str) -> Vec<String> {
+    let trimmed = root_pid.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let first_level = direct_children_via_task(&env.proc_base, trimmed);
+    let fallback = first_level
+        .is_none()
+        .then(|| ppid_children_map(&env.proc_base));
+    let mut found = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let initial = first_level.unwrap_or_else(|| {
+        fallback
+            .as_ref()
+            .and_then(|map| map.get(trimmed))
+            .cloned()
+            .unwrap_or_default()
+    });
+    enqueue_descendants(trimmed, initial, &mut found, &mut queue);
+    while let Some(cur) = queue.pop_front() {
+        let next = fallback.as_ref().map_or_else(
+            || direct_children_via_task(&env.proc_base, &cur).unwrap_or_default(),
+            |map| map.get(&cur).cloned().unwrap_or_default(),
+        );
+        enqueue_descendants(trimmed, next, &mut found, &mut queue);
+    }
+    found.into_iter().collect()
 }

@@ -1155,7 +1155,24 @@ pub(crate) fn run_clash_ws_close(env: &Env, ws_id: &str) -> i32 {
     )
 }
 
-/// 后台异步通知客机 `OpenClash` 关闭全部现有活动连接（切网后避免继续复用旧链路），通道未就绪时静默返回。
+/// 通过已连接的 `clash-rpc.sock` 发送一条单行 JSON 请求并等待单行应答；写失败、超时或对端关闭时返回 false。
+fn send_rpc_req(env: &Env, br: &mut BufReader<UnixStream>, cmd: &str, label: &str) -> bool {
+    let stream = br.get_mut();
+    if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut line = String::new();
+    match br.read_line(&mut line) {
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(err) => {
+            dlog_env(env, "clash", &format!("{label} 读应答失败：{err}"));
+            false
+        }
+    }
+}
+
+/// 后台异步通知客机 `OpenClash` 清空 DNS 缓存并关闭全部现有活动连接（切网后避免复用旧链路或旧运营商 CDN 解析结果），通道未就绪时静默返回。
 pub(crate) fn close_connections_async(env: &Env) {
     let rpc_sock = env.run_dir().join("clash-rpc.sock");
     if !rpc_sock.exists() {
@@ -1165,7 +1182,7 @@ pub(crate) fn close_connections_async(env: &Env) {
     if let Err(err) = thread::Builder::new()
         .name("xr-clash-close".to_owned())
         .spawn(move || {
-            let Ok(mut stream) = UnixStream::connect(&rpc_sock) else {
+            let Ok(stream) = UnixStream::connect(&rpc_sock) else {
                 return;
             };
             note_sock(
@@ -1178,14 +1195,20 @@ pub(crate) fn close_connections_async(env: &Env) {
                 "clash-close 写超时",
                 stream.set_write_timeout(Some(Duration::from_secs(2))),
             );
-            let cmd = "{\"id\":\"net_switch\",\"op\":\"req\",\"method\":\"DELETE\",\"path\":\"/connections\"}\n";
-            if stream.write_all(cmd.as_bytes()).is_err() || stream.flush().is_err() {
-                return;
-            }
             let mut br = BufReader::new(stream);
-            let mut line = String::new();
-            if let Err(err) = br.read_line(&mut line) {
-                dlog_env(&env_bg, "clash", &format!("clash-close 读应答失败：{err}"));
+            for (label, cmd) in [
+                (
+                    "clash-dns-flush",
+                    "{\"id\":\"net_switch_dns\",\"op\":\"req\",\"method\":\"POST\",\"path\":\"/cache/dns/flush\"}\n",
+                ),
+                (
+                    "clash-close",
+                    "{\"id\":\"net_switch\",\"op\":\"req\",\"method\":\"DELETE\",\"path\":\"/connections\"}\n",
+                ),
+            ] {
+                if !send_rpc_req(&env_bg, &mut br, cmd, label) {
+                    break;
+                }
             }
         })
     {

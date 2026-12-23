@@ -243,6 +243,10 @@ fn cgroup_escape_tree_skips_dead_pid() -> Result<(), Failure> {
         ensure_ok(fs::create_dir_all(&dir), "建测试目录")?;
     }
     ensure_ok(
+        fs::write(env.cgroup_root.join("cgroup.procs"), ""),
+        "准备 cgroup.procs",
+    )?;
+    ensure_ok(
         fs::write(env.xr_data.join("config/config.conf"), "XR_DEBUG=1\n"),
         "开启调试日志",
     )?;
@@ -261,6 +265,51 @@ fn cgroup_escape_tree_skips_dead_pid() -> Result<(), Failure> {
         !dbg.contains("cgroup_escape 未成功"),
         "死 PID 不产生 cgroup_escape 未成功日志",
     )
+}
+
+/// `crosvm.pid` 存活且有沙箱子进程时，`cgroup_escape_tree` 会连同子进程一并迁移并调低 OOM 分数。
+///
+/// # Errors
+///
+/// 目录创建或断言不满足时返回 [`Failure`]。
+#[test]
+fn cgroup_escape_tree_escapes_crosvm_children() -> Result<(), Failure> {
+    let tmp = ensure_ok(TempDir::new(), "临时目录")?;
+    let mut env = env_at(&tmp.path().join("data"));
+    env.proc_base = tmp.path().join("proc");
+    env.cgroup_root = tmp.path().join("cg");
+    for dir in [
+        env.run_dir(),
+        env.xr_data.join("config"),
+        env.xr_data.join("log"),
+        env.cgroup_root.clone(),
+        env.proc_base.join("1000"),
+        env.proc_base.join("2000/task/2000"),
+        env.proc_base.join("2001"),
+    ] {
+        ensure_ok(fs::create_dir_all(&dir), "建测试目录")?;
+    }
+    ensure_ok(fs::write(env.cgroup_root.join("cgroup.procs"), ""), "写")?;
+    ensure_ok(fs::write(env.run_dir().join("crosvm.pid"), "2000\n"), "写")?;
+    ensure_ok(
+        fs::write(env.proc_base.join("2000/task/2000/children"), "2001\n"),
+        "写子进程",
+    )?;
+    for pid in ["1000", "2000", "2001"] {
+        ensure_ok(
+            fs::write(env.proc_base.join(pid).join("oom_score_adj"), "0\n"),
+            "写 oom",
+        )?;
+    }
+    cgroup_escape_tree(&env, 1000_u32);
+    for pid in ["1000", "2000", "2001"] {
+        let oom = ensure_ok(
+            fs::read_to_string(env.proc_base.join(pid).join("oom_score_adj")),
+            "读 oom",
+        )?;
+        ensure_eq(&oom.trim(), &"-1000", &format!("pid {pid} OOM 分数已设置"))?;
+    }
+    Ok(())
 }
 
 /// 守护进程与看门狗同一次异常退出共享去重键，第二次调用不重复记 ERROR，且客机运行态文件全部清理。

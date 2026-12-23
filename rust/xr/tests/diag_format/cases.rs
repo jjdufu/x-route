@@ -21,6 +21,7 @@ pub(crate) fn normalize(raw: &str, tmp: &str) -> String {
     for line in replaced.lines().skip(1) {
         let host_dependent = line.starts_with("net/ipv4/ip_forward=")
             || line.starts_with("net/ipv6/conf/all/forwarding=")
+            || line.starts_with("net/netfilter/nf_conntrack_")
             || line.starts_with("ipv6.");
         match line.split_once('=') {
             Some((key, _value)) if host_dependent => {
@@ -49,7 +50,7 @@ fn fake_bin(dir: &Path, name: &str) -> Result<(), Failure> {
         .map_err(|err| Failure::new(&err.to_string()))
 }
 
-/// 准备隔离的 `Env`：数据目录、`sysnet`、`sysbin` 都在临时目录中。
+/// 准备隔离的 `Env`：数据目录、`sysnet`、`sysbin` 与 `proc_base` 都在临时目录中。
 ///
 /// # Errors
 ///
@@ -59,7 +60,13 @@ pub(crate) fn snapshot_env(dir: &Path) -> Result<Env, Failure> {
     env.xr_data = dir.join("data");
     env.sysnet = dir.join("sysnet");
     env.sysbin = dir.join("bin");
-    for sub in [env.run_dir(), env.sysnet.clone(), env.sysbin.clone()] {
+    env.proc_base = dir.join("proc");
+    for sub in [
+        env.run_dir(),
+        env.sysnet.clone(),
+        env.sysbin.clone(),
+        env.proc_base.clone(),
+    ] {
         fs::create_dir_all(sub).map_err(|err| Failure::new(&err.to_string()))?;
     }
     for name in ["ip", "iptables", "ip6tables", "iw"] {
@@ -126,8 +133,37 @@ fn sort_unordered(text: &str) -> String {
     out
 }
 
+/// 在 `full_env` 中写入假 `crosvm` 主进程与其沙箱子进程的 `/proc` 节点。
+///
+/// # Errors
+///
+/// 准备目录或文件失败时返回错误。
+fn seed_fake_vm_procs(env: &Env) -> Result<(), Failure> {
+    let put = |path: &Path, body: &str| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| Failure::new(&err.to_string()))?;
+        }
+        fs::write(path, body).map_err(|err| Failure::new(&err.to_string()))
+    };
+    put(&env.run_dir().join("crosvm.pid"), "2000\n")?;
+    for (rel, body) in [
+        ("2000/comm", "crosvm\n"),
+        ("2000/cgroup", "0::/\n"),
+        ("2000/cpuset", "/\n"),
+        ("2000/oom_score_adj", "-1000\n"),
+        ("2000/task/2000/children", "2001\n"),
+        ("2001/comm", "crosvm_net\n"),
+        ("2001/cgroup", "0::/\n"),
+        ("2001/cpuset", "/\n"),
+        ("2001/oom_score_adj", "-1000\n"),
+    ] {
+        put(&env.proc_base.join(rel), body)?;
+    }
+    Ok(())
+}
+
 /// 在 [`snapshot_env`] 基础上加两座网桥（一座有端口）、一个无线接口（假 `iw` 输出信息与连接设备）、
-/// 热点接口记录，以及状态、客机文件和多个 `run/net.*` 文件（含超过 300 字节、带换行的内容与一个同名目录）。
+/// 热点接口记录、假 `crosvm` 主/子进程，以及状态、客机文件和多个 `run/net.*` 文件（含超过 300 字节、带换行的内容与一个同名目录）。
 ///
 /// # Errors
 ///
@@ -163,6 +199,7 @@ fn full_env(dir: &Path) -> Result<Env, Failure> {
         put(&run.join(rel), body)?;
     }
     mk(&run.join("net.dir"))?;
+    seed_fake_vm_procs(&env)?;
     Ok(env)
 }
 

@@ -1,6 +1,6 @@
 id=xrouter
 name=XRouter
-version=v4.3.6
-versionCode=436
+version=v4.3.7
+versionCode=437
 author=jjdufu
 description=在手机上运行 OpenWrt。

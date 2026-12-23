@@ -67,6 +67,18 @@ iptables -w -t nat -S POSTROUTING
 ## <临时目录>/bin/iptables -w -t nat -S XR_NAT
 iptables -w -t nat -S XR_NAT
 
+## <临时目录>/bin/iptables -w -t nat -nvxL XR_NAT
+iptables -w -t nat -nvxL XR_NAT
+
+## <临时目录>/bin/iptables -w -t nat -S OUTPUT
+iptables -w -t nat -S OUTPUT
+
+## <临时目录>/bin/iptables -w -t nat -nvxL XR_DNS
+iptables -w -t nat -nvxL XR_DNS
+
+## <临时目录>/bin/iptables -w -t mangle -nvxL XR_MSS
+iptables -w -t mangle -nvxL XR_MSS
+
 ## <临时目录>/bin/iptables -w -S OUTPUT
 iptables -w -S OUTPUT
 
@@ -85,6 +97,12 @@ ip6tables -w -nvxL XR_FWD6
 ## <临时目录>/bin/ip6tables -w -S OUTPUT
 ip6tables -w -S OUTPUT
 
+## <临时目录>/bin/ip6tables -w -nvxL XR_OUT6
+ip6tables -w -nvxL XR_OUT6
+
+## <临时目录>/bin/ip6tables -w -t mangle -nvxL XR_MSS
+ip6tables -w -t mangle -nvxL XR_MSS
+
 ## <临时目录>/bin/ip6tables -w -S XR_HS6
 ip6tables -w -S XR_HS6
 
@@ -95,6 +113,8 @@ xrbr1: 端口 xr1
 ## sysctl
 net/ipv4/ip_forward=<值>
 net/ipv6/conf/all/forwarding=<值>
+net/netfilter/nf_conntrack_count=<值>
+net/netfilter/nf_conntrack_max=<值>
 
 ## 热点
 Interface wlan1
@@ -118,4 +138,8 @@ net.hs_if=wlan1
 net.long=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 net.up_if=wlan0 
 state=stable 
+
+## 虚拟机进程
+pid=2000 role=main comm=crosvm cgroup=0::/ cpuset=/ oom=-1000
+pid=2001 role=child comm=crosvm_net cgroup=0::/ cpuset=/ oom=-1000
 
