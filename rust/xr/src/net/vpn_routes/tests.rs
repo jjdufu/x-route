@@ -10,9 +10,9 @@ use tempfile::TempDir;
 use xr_test_support::{Failure, ensure, ensure_eq, ensure_ok};
 
 use super::{
-    RejectKind, Rejected, display_dst, guest_routes_file, local_net_ifaces, parse_rejected,
-    rejected_body, route_in_table, routes_check, routes_reassert, rule4801_present, sync_rejected,
-    tether_ifaces,
+    RejectKind, Rejected, display_dst, guest_routes_file, is_p2p_iface, local_net_fingerprint,
+    local_net_ifaces, parse_rejected, rejected_body, route_in_table, routes_check, routes_reassert,
+    rule4801_present, sync_rejected, tether_ifaces,
 };
 use crate::config::Config;
 use crate::env::Env;
@@ -442,5 +442,135 @@ fn routes_reassert_repairs_ndc_and_fallback_accurately() -> Result<(), Failure> 
     ensure(
         calls_fb.contains("ip rule add pref 4801 to 10.8.0.0/24 lookup 97"),
         "fallback 补回 4801 规则",
+    )
+}
+
+/// 覆盖各平台 Wi-Fi Direct / Aware / NAN 接口命名，且仅在 `IPv6` `local_network` 表出现的对等网卡同样参与本地冲突退让，同时排除 `lo` 与组播项。
+///
+/// # Errors
+///
+/// 准备文件失败或任一检查不成立时返回 [`Failure`]。
+#[test]
+fn aware_variants_and_ipv6_local_table_detected_without_lo() -> Result<(), Failure> {
+    for p2p in [
+        "p2p0",
+        "p2p-p2p0-0",
+        "aware_data0",
+        "wifi-aware0",
+        "wifi_aware0",
+        "nan0",
+    ] {
+        ensure(is_p2p_iface(p2p), &format!("{p2p} 应识别为对等直连口"))?;
+    }
+    for non_p2p in ["wlan0", "wlan1", "wlan2", "ap0", "rndis0", "rmnet_data3"] {
+        ensure(!is_p2p_iface(non_p2p), &format!("{non_p2p} 不应误判为 P2P"))?;
+    }
+
+    let (_tmp, env) = setup()?;
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+    put(
+        &env.sysbin.join("tether"),
+        "172.29.233.0/24 dev xr0 proto static scope link\n\
+         192.168.49.0/24 via 172.29.233.254 dev xr0 proto static\n",
+    )?;
+    put(
+        &env.sysbin.join("tether6"),
+        "fe80::/64 dev p2p-p2p0-0 proto static metric 1024 pref medium\n\
+         unicast fe80::/64 dev wifi-aware0 proto static metric 1024 pref medium\n\
+         unreachable default dev lo proto kernel metric 4294967295 error -101 pref medium\n\
+         ff00::/8 dev wlan2 metric 256 pref medium\n\
+         fd7a:7872:e9::/64 dev xr0 metric 1024 pref medium\n",
+    )?;
+    ensure_eq(
+        &local_net_ifaces(&ctx),
+        &vec!["p2p-p2p0-0".to_owned(), "wifi-aware0".to_owned()],
+        "仅 IPv6 local_network 存在时仍能识别对等网卡且排除 lo/xr0/组播",
+    )?;
+    ensure(tether_ifaces(&ctx).is_empty(), "共享接口列表仍为空")?;
+
+    put(&guest_routes_file(&ctx), "192.168.49.0/24\n")?;
+    put(
+        &env.sysbin.join("addr.p2p-p2p0-0"),
+        "12: p2p-p2p0-0    inet 192.168.49.115/24 scope global p2p-p2p0-0\n",
+    )?;
+    let check = routes_check(&ctx);
+    ensure(check.valid.is_empty(), "同网段 VPN 路由自动退让给 P2P")?;
+    ensure_eq(
+        &check.rejected,
+        &vec![rej(
+            "192.168.49.0/24",
+            RejectKind::Local,
+            "192.168.49.115/24",
+        )],
+        "经 IPv6 local_network 发现的 P2P 仍触发 IPv4 冲突保护",
+    )
+}
+
+/// [`local_net_fingerprint`] 忽略 `xr0` 路由与 `IPv6` `expires` 倒计时，但在 `p2p0` 启停或地址切换时立即变化。
+///
+/// # Errors
+///
+/// 准备文件失败或任一检查不成立时返回 [`Failure`]。
+#[test]
+fn local_net_fingerprint_tracks_p2p_and_ignores_expires() -> Result<(), Failure> {
+    let (_tmp, env) = setup()?;
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+    put(
+        &env.sysbin.join("tether"),
+        "172.29.233.0/24 dev xr0 proto static scope link\n\
+         10.58.88.0/24 via 172.29.233.254 dev xr0 proto static\n",
+    )?;
+    put(
+        &env.sysbin.join("tether6"),
+        "fd7a:7872:e9::/64 dev xr0 metric 1024\n\
+         unreachable default dev lo metric 4294967295\n",
+    )?;
+    ensure_eq(
+        local_net_fingerprint(&ctx).as_str(),
+        "none",
+        "仅含 xr0 与 lo 时为空指纹",
+    )?;
+
+    put(
+        &env.sysbin.join("tether"),
+        "172.29.233.0/24 dev xr0 proto static scope link\n\
+         192.168.49.0/24 dev p2p0 proto static scope link\n",
+    )?;
+    put(
+        &env.sysbin.join("tether6"),
+        "fe80::/64 dev p2p0 proto kernel metric 256 expires 7199sec pref medium\n",
+    )?;
+    put(
+        &env.sysbin.join("addr.p2p0"),
+        "11: p2p0    inet 192.168.49.115/24 scope global p2p0\\       valid_lft forever preferred_lft forever\n",
+    )?;
+    let fp_client = local_net_fingerprint(&ctx);
+    ensure(fp_client != "none", "p2p0 拉起后指纹非空")?;
+
+    put(
+        &env.sysbin.join("tether6"),
+        "fe80::/64 dev p2p0 proto kernel metric 256 expires 3500sec pref medium\n",
+    )?;
+    ensure_eq(
+        &local_net_fingerprint(&ctx),
+        &fp_client,
+        "IPv6 expires 倒计时刷新不得引起指纹抖动",
+    )?;
+
+    put(
+        &env.sysbin.join("addr.p2p0"),
+        "11: p2p0    inet 192.168.49.1/24 scope global p2p0\n",
+    )?;
+    let fp_go = local_net_fingerprint(&ctx);
+    ensure(fp_go != fp_client, "P2P 角色/IP 变化时指纹随之更新")?;
+
+    put(&env.sysbin.join("tether"), "")?;
+    put(&env.sysbin.join("tether6"), "")?;
+    ensure_eq(
+        local_net_fingerprint(&ctx).as_str(),
+        "none",
+        "p2p0 断开后恢复空指纹",
     )
 }

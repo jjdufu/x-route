@@ -107,7 +107,7 @@ done
 # 常驻通知以 android 身份发出，卸载时经 app_process 显式撤销
 # 撤销后以 dumpsys 核对，仍在则重试
 chk '[ "$(grep -c "app_process -Djava.class.path=$T/live/bin/xrnotify.jar /system/bin --nice-name=xrnotify-cancel com.xrouter.notify.Main cancel" "$MOCK/calls")" -eq 2 ]'
-for p in 4800 4801 18800 18900 19050 19060 19100; do chk 'grep -qx "ip -6 rule del pref $p" "$MOCK/calls" && grep -qx "ip rule del pref $p" "$MOCK/calls"'; done
+for p in 4800 4801 18800 18900 19050 19060 19080 19100; do chk 'grep -qx "ip -6 rule del pref $p" "$MOCK/calls" && grep -qx "ip rule del pref $p" "$MOCK/calls"'; done
 # 再次卸载：目录已空、工具缺失也不应非 0；纯 shell 兜底路径恢复宿主 TCP 调优原值
 mkdir -p "$XR_DATA/run" "$T/proc/sys/net/ipv4" "$T/proc/sys/net/core"
 echo "bbr" > "$T/proc/sys/net/ipv4/tcp_congestion_control"

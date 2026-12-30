@@ -562,7 +562,11 @@ pub fn hs_subnet_clash(
     {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
-            skip.extend(dev_values(line));
+            skip.extend(
+                dev_values(line)
+                    .into_iter()
+                    .filter(|dev| !crate::net::vpn_routes::is_p2p_iface(dev)),
+            );
         }
     }
     if let Ok(out) = Command::new(&ip_bin)

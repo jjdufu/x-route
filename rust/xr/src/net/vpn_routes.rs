@@ -65,32 +65,106 @@ pub(crate) fn is_ip6_cidr(route: &str) -> bool {
     route.contains(':')
 }
 
-/// 接口属于 Wi-Fi Direct（`p2p*`）或 Wi-Fi Aware（`aware*`）对等直连网卡时返回 true，不作为热点接管或管理开放对象。
+/// 接口属于 Wi-Fi Direct（`p2p*`）或 Wi-Fi Aware / NAN（`aware*`、`wifi-aware*`、`wifi_aware*`、`nan*`）对等直连网卡时返回 true，不作为热点接管或管理开放对象。
 #[must_use]
 pub(crate) fn is_p2p_iface(name: &str) -> bool {
-    name.starts_with("p2p") || name.starts_with("aware")
+    name.starts_with("p2p")
+        || name.starts_with("aware")
+        || name.starts_with("wifi-aware")
+        || name.starts_with("wifi_aware")
+        || name.starts_with("nan")
 }
 
-/// `local_network` 表中出现的本地直连设备列表（含热点、USB 共享与 `p2p*`/`aware*`），排除 `xr0`。
-#[must_use]
-pub(crate) fn local_net_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
-    let out = ctx.ip(&["route", "show", "table", "local_network"]);
-    let mut set = BTreeSet::new();
-    for line in out.stdout.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        for (idx, tok) in tokens.iter().enumerate() {
-            if *tok == "dev"
-                && let Some(dev) = tokens.get(idx.saturating_add(1))
-                && *dev != XR_IF
-            {
-                set.extend(iter::once((*dev).to_owned()));
+/// 路由首词属于非单播直连前缀（默认、不可达、组播等）时返回 true。
+fn is_non_unicast_route_head(head: &str) -> bool {
+    matches!(
+        head,
+        "default"
+            | "unreachable"
+            | "prohibit"
+            | "blackhole"
+            | "throw"
+            | "local"
+            | "broadcast"
+            | "anycast"
+            | "multicast"
+            | "ff00::/8"
+    )
+}
+
+/// 从 `local_network` 路由表输出中收集排除 `xr0` 与 `lo` 后的（设备名, 目的前缀）集合。
+fn collect_local_table_routes(stdout: &str, routes: &mut BTreeSet<(String, String)>) {
+    for line in stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        let head = if first == "unicast" {
+            let Some(real_dst) = tokens.next() else {
+                continue;
+            };
+            real_dst
+        } else {
+            first
+        };
+        if is_non_unicast_route_head(head) {
+            continue;
+        }
+        let mut prev = head;
+        for tok in tokens {
+            if prev == "dev" && tok != XR_IF && tok != "lo" {
+                routes.extend(iter::once((tok.to_owned(), head.to_owned())));
             }
+            prev = tok;
         }
     }
-    set.into_iter().collect()
 }
 
-/// 共享网络（热点、USB 共享等）接口列表：`local_network` 表中的设备，排除 `xr0` 与 `p2p*`/`aware*`。
+/// 扫描 `IPv4` 与 `IPv6` 的 `local_network` 表，返回有序去重的（设备名, 目的前缀）集合（排除 `xr0`、`lo` 与非单播项）。
+fn local_net_routes(ctx: &NetCtx<'_>) -> BTreeSet<(String, String)> {
+    let mut routes = BTreeSet::new();
+    let out4 = ctx.ip(&["route", "show", "table", "local_network"]);
+    collect_local_table_routes(&out4.stdout, &mut routes);
+    let out6 = ctx.ip6(&["route", "show", "table", "local_network"]);
+    collect_local_table_routes(&out6.stdout, &mut routes);
+    routes
+}
+
+/// `local_network` 表（`IPv4` 与 `IPv6`）中出现的本地直连设备列表（含热点、USB 共享与 `p2p*`/`aware*`），排除 `xr0` 与 `lo`。
+#[must_use]
+pub(crate) fn local_net_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
+    let devs: BTreeSet<String> = local_net_routes(ctx)
+        .into_iter()
+        .map(|(dev, _)| dev)
+        .collect();
+    devs.into_iter().collect()
+}
+
+/// 本地直连网络（`local_network` 表中非 `xr0`/`lo` 的路由目的前缀与接口地址）的确定性指纹，不含 `IPv6` 生存期倒计时字段。
+#[must_use]
+pub(crate) fn local_net_fingerprint(ctx: &NetCtx<'_>) -> String {
+    let routes = local_net_routes(ctx);
+    if routes.is_empty() {
+        return "none".to_owned();
+    }
+    let mut devs = BTreeSet::new();
+    let mut items = Vec::with_capacity(routes.len());
+    for (dev, dst) in routes {
+        devs.extend(iter::once(dev.clone()));
+        items.push(format!("rt:{dev}:{dst}"));
+    }
+    for dev in devs {
+        let mut addrs = iface_addrs(ctx, &dev);
+        addrs.sort();
+        addrs.dedup();
+        for addr in addrs {
+            items.push(format!("ad:{dev}:{addr}"));
+        }
+    }
+    cksum_crc_like(items.join("\n").as_bytes())
+}
+
+/// 共享网络（热点、USB 共享等）接口列表：`local_network` 表中的设备，排除 `xr0`、`lo` 与 `p2p*`/`aware*`。
 #[must_use]
 pub(crate) fn tether_ifaces(ctx: &NetCtx<'_>) -> Vec<String> {
     local_net_ifaces(ctx)

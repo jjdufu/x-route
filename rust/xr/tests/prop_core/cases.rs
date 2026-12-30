@@ -298,10 +298,13 @@ case "$*" in
       "20: wlan0    inet 192.168.31.88/24 brd 192.168.31.255 scope global wlan0" \
       "21: rmnet_data1    inet 10.120.5.6/30 scope global rmnet_data1" \
       "30: wlan2    inet 10.233.0.47/24 scope global wlan2" \
+      "35: p2p0    inet 192.168.49.115/24 scope global p2p0" \
       "40: xr0    inet 172.29.233.1/24 scope global xr0"
     ;;
   "route show table local_network")
-    echo "10.233.0.0/24 dev wlan2 proto static scope link"
+    printf '%s\n' \
+      "10.233.0.0/24 dev wlan2 proto static scope link" \
+      "192.168.49.0/24 dev p2p0 proto static scope link"
     ;;
 esac
 "#;
@@ -324,6 +327,11 @@ esac
         &hs_subnet_clash(&env, "172.29.233", "192.168.31.1/24", None).as_deref(),
         &Some("wlan0 192.168.31.88/24"),
         "与 wlan0 冲突",
+    )?;
+    ensure_eq(
+        &hs_subnet_clash(&env, "172.29.233", "192.168.49.1/24", Some("wlan2")).as_deref(),
+        &Some("p2p0 192.168.49.115/24"),
+        "与活跃 p2p0 冲突（不得当作可接管热点跳过）",
     )?;
     ensure(
         hs_subnet_clash(&env, "172.29.233", "10.233.0.1/24", Some("wlan2")).is_none(),

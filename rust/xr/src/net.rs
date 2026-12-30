@@ -34,8 +34,8 @@ use crate::net::ipv6::{
 };
 use crate::net::tune::{restore_host_tcp, tune_host_tcp};
 use crate::net::vpn_routes::{
-    is_p2p_iface, local_net_ifaces, routes_clear, routes_file_cksum, routes_reassert, routes_sync,
-    tether_ifaces,
+    is_p2p_iface, local_net_fingerprint, local_net_ifaces, routes_clear, routes_file_cksum,
+    routes_reassert, routes_sync, tether_ifaces,
 };
 use crate::out::emit;
 use crate::sys::exec::note_exec_result;
@@ -44,6 +44,8 @@ use crate::sys::spawn;
 use crate::sys::{LockWait, PathLock, is_pid_running, send_signal};
 use crate::traffic::{acct_hooks, acct_present, acct_present6, acct_setup, acct_teardown};
 
+/// 网关模式（`global`）下优先放行安卓本地直连网络（Wi-Fi P2P / Aware / 热点直连，`fwmark 0x0/0x10000`）的策略路由优先级（位于 `19060` 之后、`19100` 之前）。
+const LOCAL_PREF: &str = "19080";
 /// 网关模式（`global`）下全局路由规则的优先级。
 const GW_PREF: &str = "19100";
 /// 网关模式使用的路由表号。
@@ -56,6 +58,8 @@ const FAKEIP_CIDR: &str = "198.18.0.0/15";
 const REJ6_PREF: &str = "19060";
 /// `IPv6` 拦截使用的路由表号。
 const REJ6_TABLE: &str = "235";
+/// 对等直连网卡（Wi-Fi Direct / Wi-Fi Aware / NAN）在 `iptables`/`ip6tables` 中的通配前缀列表。
+const P2P_IF_PATTERNS: [&str; 5] = ["p2p+", "aware+", "wifi-aware+", "wifi_aware+", "nan+"];
 
 /// 接口名属于蜂窝数据网卡（`rmnet`、`ccmni`、`seth` 及其 `v4-` 464XLAT 接口）时返回 true。
 fn is_cell_iface(name: &str) -> bool {
@@ -488,7 +492,7 @@ fn copy_dev_routes6(ctx: &NetCtx<'_>, dev: &str) {
     }
 }
 
-/// 安装网关的 `IPv4` 路由表与策略路由（含优先于 `netd` 显式网络规则的本机 `Fake-IP` 策略路由）。
+/// 安装网关的 `IPv4` 路由表与策略路由（含优先于 `netd` 显式网络规则的本机 `Fake-IP` 规则，以及全局兜底前的本地直连网络规则）。
 fn gw_install_v4(ctx: &NetCtx<'_>, outs: &[String], tethers: &[String]) {
     ctx.ip_run(&["route", "flush", "table", GW_TABLE]);
     for dev4 in outs.iter().chain(tethers.iter()) {
@@ -512,11 +516,23 @@ fn gw_install_v4(ctx: &NetCtx<'_>, outs: &[String], tethers: &[String]) {
         "lookup",
         GW_TABLE,
     ]);
+    let tbl = ctx.lnt();
+    while ctx.ip(&["rule", "del", "pref", LOCAL_PREF]).success() {}
+    ctx.ip_run(&[
+        "rule",
+        "add",
+        "pref",
+        LOCAL_PREF,
+        "fwmark",
+        "0x0/0x10000",
+        "lookup",
+        tbl,
+    ]);
     while ctx.ip(&["rule", "del", "pref", GW_PREF]).success() {}
     ctx.ip_run(&["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE]);
 }
 
-/// 安装网关的 `IPv6` 路由表与拦截规则。
+/// 安装网关的 `IPv6` 路由表、本地直连优先规则与拦截规则。
 fn gw_install_v6(ctx: &NetCtx<'_>, gateway: &str, outs6: &[String], local_ifs: &[String]) {
     ctx.ip6_run(&["route", "flush", "table", GW_TABLE]);
     for dev6 in outs6.iter().chain(local_ifs.iter()) {
@@ -539,6 +555,18 @@ fn gw_install_v6(ctx: &NetCtx<'_>, gateway: &str, outs6: &[String], local_ifs: &
             GW_TABLE,
         ]);
     }
+    let tbl = ctx.lnt();
+    while ctx.ip6(&["rule", "del", "pref", LOCAL_PREF]).success() {}
+    ctx.ip6_run(&[
+        "rule",
+        "add",
+        "pref",
+        LOCAL_PREF,
+        "fwmark",
+        "0x0/0x10000",
+        "lookup",
+        tbl,
+    ]);
     while ctx.ip6(&["rule", "del", "pref", GW_PREF]).success() {}
     ctx.ip6_run(&["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE]);
 
@@ -571,12 +599,14 @@ fn gw_install(ctx: &NetCtx<'_>, gateway: &str, outs: &[String], outs6: &[String]
     );
 }
 
-/// 拆除网关：删除网关与 `IPv6` 拦截的规则和路由表，删除 `run/net.gw`。
+/// 拆除网关：删除网关、本地直连优先与 `IPv6` 拦截的规则和路由表，删除 `run/net.gw`。
 fn gw_remove(ctx: &NetCtx<'_>) {
     while ctx.ip(&["rule", "del", "pref", FAKEIP_PREF]).success() {}
     while ctx.ip(&["rule", "del", "pref", GW_PREF]).success() {}
+    while ctx.ip(&["rule", "del", "pref", LOCAL_PREF]).success() {}
     ctx.ip_run(&["route", "flush", "table", GW_TABLE]);
     while ctx.ip6(&["rule", "del", "pref", GW_PREF]).success() {}
+    while ctx.ip6(&["rule", "del", "pref", LOCAL_PREF]).success() {}
     ctx.ip6_run(&["route", "flush", "table", GW_TABLE]);
     while ctx.ip6(&["rule", "del", "pref", REJ6_PREF]).success() {}
     ctx.ip6_run(&["route", "flush", "table", REJ6_TABLE]);
@@ -1106,6 +1136,9 @@ fn dns_nat_sync(ctx: &NetCtx<'_>, enable: bool) {
         "RETURN",
     ]);
     ctx.ipt_run(&["-t", "nat", "-A", "XR_DNS", "-d", &net4, "-j", "RETURN"]);
+    for p2p_pat in P2P_IF_PATTERNS {
+        ctx.ipt_run(&["-t", "nat", "-A", "XR_DNS", "-o", p2p_pat, "-j", "RETURN"]);
+    }
     for proto in ["udp", "tcp"] {
         ctx.ipt_run(&[
             "-t",
@@ -1204,6 +1237,9 @@ fn out6_dns_sync(ctx: &NetCtx<'_>, block: bool, outs6: &[String]) {
     }
     ctx.ip6t_run(&["-F", "XR_OUT6"]);
     ctx.ip6t_run(&["-A", "XR_OUT6", "-o", XR_IF, "-j", "RETURN"]);
+    for p2p_pat in P2P_IF_PATTERNS {
+        ctx.ip6t_run(&["-A", "XR_OUT6", "-o", p2p_pat, "-j", "RETURN"]);
+    }
     ctx.ip6t_run(&[
         "-A",
         "XR_OUT6",
@@ -1344,6 +1380,11 @@ fn sync_all_unlocked(env: &Env) {
     } else {
         gw_install(&ctx, gw, &plan.outs, &plan.outs6);
     }
+    fsx::write_logged(
+        env,
+        run.join("net.local"),
+        format!("{}\n", local_net_fingerprint(&ctx)),
+    );
 }
 
 /// `xr0` 存在时推送时间并在网络锁内做一次完整对账。
@@ -1491,7 +1532,50 @@ fn joined_trailing(list: &[String]) -> String {
     }
 }
 
-/// 比对上游、出口、开放接口、网关形态、`IPv6` 出口与来源、路由文件校验和、`MTU` 与上次记录，有变化时记调试日志并完整对账。
+/// `watch_state` 用于比对的快照指纹集合（任一项与 `run/` 记录不一致即需重新对账）。
+#[derive(Debug)]
+struct WatchSnapshot {
+    /// 当前默认上游接口名。
+    up: String,
+    /// 当前 `IPv4` 出口列表（尾随空格格式）。
+    outs_str: String,
+    /// 当前管理开放接口列表（尾随空格格式）。
+    ex_str: String,
+    /// 期望的网关形态（`off`、`v6` 或 `block`）。
+    want_gw: &'static str,
+    /// 当前 `IPv6` 出口列表（尾随空格格式）。
+    v6_outs_str: String,
+    /// 客机 `IPv6` 启用标记（`"1"` 或 `""`）。
+    vm_v6_s: &'static str,
+    /// 上游与共享接口的全局 `IPv6` 地址指纹。
+    v6src_now: String,
+    /// 客机 `OpenVPN` 路由文件指纹。
+    vpn_cksum: String,
+    /// 期望的 `xr0` `MTU` 文本。
+    mtu_now: String,
+    /// `local_network` 本地直连路由与地址指纹。
+    local_now: String,
+}
+
+impl WatchSnapshot {
+    /// 与 `run/` 目录中上次对账落盘的状态比对，任一项变化时返回 true。
+    fn differs_from(&self, run: &std::path::Path) -> bool {
+        let read = |name: &str| fs::read_to_string(run.join(name)).unwrap_or_default();
+        let have_gw = fs::read_to_string(run.join("net.gw")).unwrap_or_else(|_| "off".to_owned());
+        self.up != read("net.up_if").trim()
+            || self.outs_str.trim() != read("net.up_out").trim()
+            || self.ex_str.trim() != read("net.expose_if").trim()
+            || self.want_gw != have_gw.trim()
+            || self.v6_outs_str.trim() != read("net.up_out6").trim()
+            || self.vm_v6_s != read("net.v6").trim()
+            || self.v6src_now.trim() != read("net.v6src").trim()
+            || self.vpn_cksum != read("vpn.cksum").trim()
+            || self.mtu_now != read("net.mtu").trim()
+            || self.local_now != read("net.local").trim()
+    }
+}
+
+/// 比对上游、出口、开放接口、网关形态、`IPv6` 出口与来源、路由文件校验和、`MTU`、本地直连网络与上次记录，有变化时记调试日志并完整对账。
 ///
 /// 返回本轮探测到的（上游接口, `IPv4` 出口）。
 fn watch_state(ctx: &NetCtx<'_>) -> (String, Vec<String>) {
@@ -1500,43 +1584,41 @@ fn watch_state(ctx: &NetCtx<'_>) -> (String, Vec<String>) {
     let up = upstream_iface(ctx);
     let outs = upstream_out(ctx, &up);
     let ex = expose_ifaces(ctx, &up);
-    let ex_str = joined_trailing(&ex);
-    let outs_str = joined_trailing(&outs);
     let outs6 = upstream_out6(ctx, &up);
-    let v6_outs_str = joined_trailing(&outs6);
-
-    let have_gw = fs::read_to_string(run.join("net.gw")).unwrap_or_else(|_| "off".to_owned());
-    let gw_trimmed = have_gw.trim();
-    let want_gw = gw_want(ctx);
-    let ck = routes_file_cksum(ctx);
-    let mtu_now = upstream_mtu(ctx, &up, &outs).to_string();
-
-    let read = |name: &str| fs::read_to_string(run.join(name)).unwrap_or_default();
-    let old_up = read("net.up_if");
-    let old_ex = read("net.expose_if");
-    let old_mtu = read("net.mtu");
-    let vm_v6_s = if vm_v6(env) { "1" } else { "" };
-    let v6src_now = format!("{} ", v6_src_fingerprint(ctx, &outs6));
-    let changed = up != old_up.trim()
-        || outs_str.trim() != read("net.up_out").trim()
-        || ex_str.trim() != old_ex.trim()
-        || want_gw != gw_trimmed
-        || v6_outs_str.trim() != read("net.up_out6").trim()
-        || vm_v6_s != read("net.v6").trim()
-        || v6src_now.trim() != read("net.v6src").trim()
-        || ck != read("vpn.cksum").trim()
-        || mtu_now != old_mtu.trim();
-    if changed {
+    let snap = WatchSnapshot {
+        up: up.clone(),
+        outs_str: joined_trailing(&outs),
+        ex_str: joined_trailing(&ex),
+        want_gw: gw_want(ctx),
+        v6_outs_str: joined_trailing(&outs6),
+        vm_v6_s: if vm_v6(env) { "1" } else { "" },
+        v6src_now: format!("{} ", v6_src_fingerprint(ctx, &outs6)),
+        vpn_cksum: routes_file_cksum(ctx),
+        mtu_now: upstream_mtu(ctx, &up, &outs).to_string(),
+        local_now: local_net_fingerprint(ctx),
+    };
+    if snap.differs_from(&run) {
+        let read = |name: &str| fs::read_to_string(run.join(name)).unwrap_or_default();
+        let have_gw = fs::read_to_string(run.join("net.gw")).unwrap_or_else(|_| "off".to_owned());
+        let old_up = read("net.up_if");
+        let old_ex = read("net.expose_if");
+        let old_mtu = read("net.mtu");
+        let old_local = read("net.local");
         dlog(
             env,
             cfg,
             "watch",
             &format!(
-                "状态变化触发同步：上游 {}->{up} 接管 {gw_trimmed}->{want_gw} 暴露 [{}]->[{}] MTU {}->{mtu_now}",
+                "状态变化触发同步：上游 {}->{up} 接管 {}->{} 暴露 [{}]->[{}] MTU {}->{} 本地 {}->{}",
                 old_up.trim(),
+                have_gw.trim(),
+                snap.want_gw,
                 old_ex.trim(),
-                ex_str.trim(),
-                old_mtu.trim()
+                snap.ex_str.trim(),
+                old_mtu.trim(),
+                snap.mtu_now,
+                old_local.trim(),
+                snap.local_now
             ),
         );
         let _lock = net_lock(env);
@@ -1568,7 +1650,7 @@ fn ensure_rule(ctx: &NetCtx<'_>, use_v6: bool, rules: &str, needles: &[&str], ar
     }
 }
 
-/// 网关已接管时补回被外部清空的 `Fake-IP` 规则（`4802`）与全局路由规则（`19100`）。
+/// 网关已接管时补回被外部清空的 `Fake-IP` 规则（`4802`）、本地直连优先规则（`19080`）与全局路由规则（`19100`）。
 fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
     if gw_want(ctx) == "off"
         || !fs::read_to_string(ctx.env.run_dir().join("net.gw"))
@@ -1576,6 +1658,7 @@ fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
     {
         return;
     }
+    let tbl = ctx.lnt();
     let to_fake = format!("to {FAKEIP_CIDR}");
     let gw_needle = format!("lookup {GW_TABLE}");
     ensure_rule(
@@ -1596,20 +1679,31 @@ fn reassert_gw_rules(ctx: &NetCtx<'_>, rules4: &str, rules6: &str) {
             GW_TABLE,
         ],
     );
-    ensure_rule(
-        ctx,
-        false,
-        rules4,
-        &[&gw_needle],
-        &["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE],
-    );
-    ensure_rule(
-        ctx,
-        true,
-        rules6,
-        &[&gw_needle],
-        &["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE],
-    );
+    for (use_v6, rules) in [(false, rules4), (true, rules6)] {
+        ensure_rule(
+            ctx,
+            use_v6,
+            rules,
+            &["fwmark 0x0/0x10000"],
+            &[
+                "rule",
+                "add",
+                "pref",
+                LOCAL_PREF,
+                "fwmark",
+                "0x0/0x10000",
+                "lookup",
+                tbl,
+            ],
+        );
+        ensure_rule(
+            ctx,
+            use_v6,
+            rules,
+            &[&gw_needle],
+            &["rule", "add", "pref", GW_PREF, "lookup", GW_TABLE],
+        );
+    }
 }
 
 /// 补回 `xr0` 入站的 `18800`（查本地网络表）与 `18900`（有上游时查上游表，无上游时 `unreachable` 防回环）。
@@ -1650,7 +1744,7 @@ fn reassert_xr0_rules(ctx: &NetCtx<'_>, tbl: &str, up: &str) {
     }
 }
 
-/// 补回被外部删除的策略路由：4800（虚拟机网段查本地网络表）、4801（`VPN` 路由及其本地网络表条目）、网关接管时的 4802/19100，以及 `xr0` 入站的 18800/18900。
+/// 补回被外部删除的策略路由：4800（虚拟机网段查本地网络表）、4801（`VPN` 路由及其本地网络表条目）、网关接管时的 4802/19080/19100，以及 `xr0` 入站的 18800/18900。
 fn reassert_rules(ctx: &NetCtx<'_>, up: &str, net4: &str, net6: &str) {
     let tbl = ctx.lnt();
     let rules4 = ctx.ip(&["rule"]).stdout;
@@ -1804,7 +1898,7 @@ pub(crate) fn watch(env: &Env) -> i32 {
         let woke_by_event = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(()) => {
                 // 合并 netd 连续下发多条规则/路由的突发事件
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(60));
                 while rx.try_recv().is_ok() {}
                 true
             }

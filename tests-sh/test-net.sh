@@ -72,7 +72,7 @@ chk 'grep -qx -- "-i wlan1 -o xr0 -d 2001:db8:10::/64 -j ACCEPT" "$MOCK/XR_FWD6"
 chk '[ "$(tail -2 "$FWD" | tr "\n" "|")" = "-o xr0 -j DROP|-i xr0 -j DROP|" ]'
 chk '$NET status | grep -q "\"mode\":\"ndc\",\"up_if\":\"rmnet_data2\",\"expose\":\"lan\",\"expose_if\":\[\"wlan1\"\]"'
 # 默认全局，但 VM 未就绪：不得安装接管规则，以免把手机上网搞断
-chk '! grep -q "rule add pref 19100" "$MOCK/calls" && [ ! -f "$RUN/net.gw" ]'
+chk '! grep -q "rule add pref 19080" "$MOCK/calls" && ! grep -q "rule add pref 19100" "$MOCK/calls" && [ ! -f "$RUN/net.gw" ]'
 
 # 2. 上游切到 Wi-Fi，XR_EXPOSE=all -> Wi-Fi 也暴露；蜂窝永不暴露
 set_kv XR_EXPOSE all
@@ -138,26 +138,26 @@ rst
 mkdir -p "$T/sysnet/xr0"
 # 上一段 down 清掉了链，需要重新 up
 $NET up
-chk 'grep -q "ip rule add pref 19100 lookup 233" "$MOCK/calls"'
+chk 'grep -q "^ip rule add pref 19080 fwmark 0x0/0x10000 lookup local_network$" "$MOCK/calls" && grep -q "ip rule add pref 19100 lookup 233" "$MOCK/calls"'
 chk 'grep -q "^ip rule add pref 18800 iif xr0 lookup local_network" "$MOCK/calls"'
 chk 'grep -q "^ip rule add pref 18900 iif xr0 lookup rmnet_data2" "$MOCK/calls"'
 chk 'grep -q "ip route replace default via 172.29.233.254 dev xr0 src 172.29.233.1 table 233" "$MOCK/calls"'
 chk 'grep -q "192.168.43.0/24 proto kernel scope link src 192.168.43.1 dev wlan1 table 233" "$MOCK/calls"'
 chk '[ "$(cat "$RUN/net.gw")" = block ]'
-# 虚拟机 IPv6 未开：本机 / 热点 IPv6 被拒绝（不绕过虚拟机），应用立即回落 IPv4
-chk 'grep -q "^ip -6 route replace unreachable default table 233" "$MOCK/calls" && grep -q "^ip -6 rule add pref 19100 lookup 233" "$MOCK/calls"'
+# 虚拟机 IPv6 未开：本机 / 热点 IPv6 被拒绝（不绕过虚拟机），应用立即回落 IPv4；但本地直连网络（19080）优先直通
+chk 'grep -q "^ip -6 route replace unreachable default table 233" "$MOCK/calls" && grep -q "^ip -6 rule add pref 19080 fwmark 0x0/0x10000 lookup local_network$" "$MOCK/calls" && grep -q "^ip -6 rule add pref 19100 lookup 233" "$MOCK/calls"'
 chk 'grep -qx -- "-i wlan1 -o rmnet_data2 -j REJECT --reject-with icmp6-adm-prohibited" "$MOCK/XR_FWD6"'
 chk '! grep -qx -- "-i xr0 -o rmnet_data2 -j ACCEPT" "$MOCK/XR_FWD6"'
 chk 'grep -qx -- "-i wlan1 -o xr0 -j ACCEPT" "$FWD" && grep -qx -- "-i xr0 -o wlan1 -j ACCEPT" "$FWD"'
 chk 'grep -qx -- "-i wlan1 -o rmnet_data2 -j DROP" "$FWD"'
 # 未就绪立即撤销
 rm -f "$RUN/state" "$RUN/crosvm.pid"; rst; $NET sync
-chk 'grep -q "ip rule del pref 19100" "$MOCK/calls" && [ ! -f "$RUN/net.gw" ]'
+chk 'grep -q "ip rule del pref 19100" "$MOCK/calls" && grep -q "ip rule del pref 19080" "$MOCK/calls" && grep -q "ip -6 rule del pref 19080" "$MOCK/calls" && [ ! -f "$RUN/net.gw" ]'
 chk '! grep -qx -- "-i wlan1 -o rmnet_data2 -j DROP" "$FWD"'
 # 旁路即使就绪也不接管
 echo ready > "$RUN/state"; echo 4321 > "$RUN/crosvm.pid"
 set_kv XR_MODE bypass; rst; $NET sync
-chk '! grep -q "pref 19100 lookup 233" "$MOCK/calls" && [ ! -f "$RUN/net.gw" ]'
+chk '! grep -q "rule add pref 19080" "$MOCK/calls" && ! grep -q "pref 19100 lookup 233" "$MOCK/calls" && [ ! -f "$RUN/net.gw" ]'
 # 仍不改写 VM 出站包（XR_MSS 的 MSS 钳制除外）
 chk '! grep -v "XR_MSS" "$MOCK/calls" | grep -qE "^iptables .*(-t mangle|--dport|--sport|-p udp|-p tcp|MARK|DSCP|TCPMSS|TOS)"'
 chk '! grep -q "^ip -6 rule add pref 19100" "$MOCK/calls" && ! grep -q -- "REJECT" "$MOCK/XR_FWD6"'
@@ -270,9 +270,9 @@ chk '! grep -q "^ip link set xr0 mtu " "$MOCK/calls" && [ "$(cat "$T/sysnet/xr0/
 echo ready > "$RUN/state"; echo 4321 > "$RUN/crosvm.pid"; : > "$MOCK/calls"; $NET sync
 chk 'grep -q "^ip link set xr0 mtu 1410" "$MOCK/calls" && [ "$(cat "$RUN/net.mtu")" = 1410 ]'
 chk 'grep -q "^ip rule add pref 4802 iif lo to 198.18.0.0/15 lookup 233" "$MOCK/calls"'
-chk '[ -f "$MOCK/dns_hook" ] && grep -qx -- "-p udp --dport 53 -j DNAT --to-destination 172.29.233.254:53" "$MOCK/XR_DNS" && grep -qx -- "-p tcp --dport 53 -j DNAT --to-destination 172.29.233.254:53" "$MOCK/XR_DNS"'
+chk '[ -f "$MOCK/dns_hook" ] && grep -qx -- "-o p2p+ -j RETURN" "$MOCK/XR_DNS" && grep -qx -- "-o wifi-aware+ -j RETURN" "$MOCK/XR_DNS" && grep -qx -- "-p udp --dport 53 -j DNAT --to-destination 172.29.233.254:53" "$MOCK/XR_DNS" && grep -qx -- "-p tcp --dport 53 -j DNAT --to-destination 172.29.233.254:53" "$MOCK/XR_DNS"'
 chk 'grep -qx -- "-o xr0 -p udp --dport 53 -j SNAT --to-source 172.29.233.1" "$MOCK/XR_NAT" && grep -qx -- "-o xr0 -p tcp --dport 53 -j SNAT --to-source 172.29.233.1" "$MOCK/XR_NAT"'
-chk 'grep -qx -- "-j XR_OUT6" "$MOCK/hook6.OUTPUT" && grep -qx -- "-p udp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited" "$MOCK/XR_OUT6" && grep -qx -- "-p tcp --dport 53 -j REJECT --reject-with tcp-reset" "$MOCK/XR_OUT6"'
+chk 'grep -qx -- "-j XR_OUT6" "$MOCK/hook6.OUTPUT" && grep -qx -- "-o p2p+ -j RETURN" "$MOCK/XR_OUT6" && grep -qx -- "-o wifi-aware+ -j RETURN" "$MOCK/XR_OUT6" && grep -qx -- "-p udp --dport 53 -j REJECT --reject-with icmp6-adm-prohibited" "$MOCK/XR_OUT6" && grep -qx -- "-p tcp --dport 53 -j REJECT --reject-with tcp-reset" "$MOCK/XR_OUT6"'
 chk 'grep -qx -- "-o rmnet_data2 -d 2000::/3 -m owner --uid-owner 10000-2147483647 -p tcp -j REJECT --reject-with tcp-reset" "$MOCK/XR_OUT6"'
 chk 'grep -qx -- "-o rmnet_data2 -d 2000::/3 -m owner --uid-owner 10000-2147483647 -j REJECT --reject-with icmp6-adm-prohibited" "$MOCK/XR_OUT6"'
 chk 'grep -qx -- "-i xr0 -p tcp ! --syn -m conntrack --ctstate NEW -j REJECT --reject-with tcp-reset" "$FWD"'
@@ -307,18 +307,48 @@ chk 'grep -qx "ip rule add pref 18900 iif xr0 unreachable" "$MOCK/calls" && grep
 echo "11000:	from all fwmark 0x0/0xffff iif lo lookup rmnet_data2" > "$MOCK/iprule"; $NET sync
 gen_on="$(cat "$RUN/net.gen" 2>/dev/null || echo "0 none")"; g_on="${gen_on%% *}"
 chk '[ "$g_on" -gt "$g_off" ] && [ "${gen_on#* }" = rmnet_data2 ] && [ "$(cat "$RUN/guest/host/net.gen")" = "$gen_on" ]'
-# Wi-Fi Direct (p2p0) 不得出现在管理暴露接口、全局转发/IPv6 拦截规则中，但 table 233 须保留其直连路由
+# CarLink / Wi-Fi Direct (p2p0)：蜂窝上游不变时动态拉起与断开
+# 1) P2P 未拉起前：OpenVPN 推送的 192.168.49.0/24 与 10.58.88.0/24 均正常生效
 set_kv XR_EXPOSE lan
 set_kv XR_MODE global
 echo "0" > "$RUN/guest/guest/ipv6"
-echo "192.168.49.0/24 proto kernel scope link src 192.168.49.1" > "$MOCK/devrt.p2p0"
+echo "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
+echo "30: wlan1    inet 192.168.44.1/24 scope global wlan1" > "$MOCK/addr.wlan1"
+rm -f "$MOCK/rt6.local_network" "$MOCK/addr.p2p0" "$MOCK/devrt.p2p0" "$MOCK/devrt6.local_network.p2p0"
+printf '%s\n' "10.58.88.0/24" "192.168.49.0/24" > "$RUN/guest/guest/openvpn.routes"
+: > "$MOCK/calls"; $NET sync
+chk 'grep -qx "192.168.49.0/24" "$RUN/routes.active" && grep -qx "10.58.88.0/24" "$RUN/routes.active"'
+local_before="$(cat "$RUN/net.local")"
+gen_p2p0="$(cat "$RUN/net.gen")"
+# 19080 本地直连规则必须先于 19100 全局兜底规则安装，确保 P2P 首包零延迟直通无竞态窗口
+ln_loc4="$(grep -n "^ip rule add pref 19080 fwmark 0x0/0x10000 lookup local_network$" "$MOCK/calls" | head -n 1 | cut -d: -f1)"
+ln_gw4="$(grep -n "^ip rule add pref 19100 lookup 233$" "$MOCK/calls" | head -n 1 | cut -d: -f1)"
+ln_loc6="$(grep -n "^ip -6 rule add pref 19080 fwmark 0x0/0x10000 lookup local_network$" "$MOCK/calls" | head -n 1 | cut -d: -f1)"
+ln_gw6="$(grep -n "^ip -6 rule add pref 19100 lookup 233$" "$MOCK/calls" | head -n 1 | cut -d: -f1)"
+chk '[ -n "$ln_loc4" ] && [ -n "$ln_gw4" ] && [ "$ln_loc4" -lt "$ln_gw4" ] && [ -n "$ln_loc6" ] && [ -n "$ln_gw6" ] && [ "$ln_loc6" -lt "$ln_gw6" ]'
+# 2) 车联以 CLIENT 加入车机 P2P（蜂窝上游 rmnet_data2 不变）：不暴露管理面、不进 XR_FWD/19060、冲突的 4801 VPN 路由自动退让、table 233 同步双栈直连路由，且不递增 net.gen
+echo "192.168.49.0/24 proto kernel scope link src 192.168.49.115" > "$MOCK/devrt.p2p0"
+echo "fe80::/64 proto static metric 1024 pref medium" > "$MOCK/devrt6.local_network.p2p0"
+echo "fe80::/64 dev p2p0 proto static metric 1024 pref medium" > "$MOCK/rt6.local_network"
+echo "31: p2p0    inet 192.168.49.115/24 scope global p2p0" > "$MOCK/addr.p2p0"
 printf '%s\n' "192.168.49.0/24 dev p2p0 proto static scope link" "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
 : > "$MOCK/calls"; $NET sync
+chk '[ "$(cat "$RUN/net.local")" != "$local_before" ] && [ "$(cat "$RUN/net.gen")" = "$gen_p2p0" ]'
 chk '[ "$(cat "$RUN/net.expose_if")" = "wlan1 " ] && ! grep -q "p2p0" "$FWD" && ! grep -q "p2p0" "$MOCK/XR_FWD6"'
 chk '! grep -q "^ip -6 rule add pref 19060 iif p2p0 " "$MOCK/calls" && grep -q "^ip -6 rule add pref 19060 iif wlan1 lookup 235$" "$MOCK/calls"'
-chk 'grep -q "^ip route replace 192.168.49.0/24 proto kernel scope link src 192.168.49.1 dev p2p0 table 233$" "$MOCK/calls"'
+chk 'grep -q "^ip route replace 192.168.49.0/24 proto kernel scope link src 192.168.49.115 dev p2p0 table 233$" "$MOCK/calls"'
+chk 'grep -q "^ip -6 route replace fe80::/64 proto static metric 1024 pref medium dev p2p0 table 233$" "$MOCK/calls"'
+chk '! grep -qx "192.168.49.0/24" "$RUN/routes.active" && grep -qx "10.58.88.0/24" "$RUN/routes.active"'
+chk 'grep -q "^192.168.49.0/24	local	192.168.49.115/24$" "$RUN/routes.rejected" && grep -q "^ip rule del pref 4801 to 192.168.49.0/24$" "$MOCK/calls"'
+# 3) 停车断开 P2P：同网段 OpenVPN 路由自动恢复，仍不递增 net.gen
+echo "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
+rm -f "$MOCK/rt6.local_network" "$MOCK/addr.p2p0" "$MOCK/devrt.p2p0" "$MOCK/devrt6.local_network.p2p0"
+: > "$MOCK/calls"; $NET sync
+chk 'grep -qx "192.168.49.0/24" "$RUN/routes.active" && grep -q "VPN 路由 192.168.49.0/24 已恢复经 VPN" "$LOG"'
+chk '[ "$(cat "$RUN/net.local")" = "$local_before" ] && [ "$(cat "$RUN/net.gen")" = "$gen_p2p0" ]'
+: > "$RUN/guest/guest/openvpn.routes"
 $NET down
-chk '[ ! -e "$RUN/net.gen" ] && [ ! -e "$RUN/guest/host/net.gen" ]'
+chk '[ ! -e "$RUN/net.gen" ] && [ ! -e "$RUN/net.local" ] && [ ! -e "$RUN/guest/host/net.gen" ]'
 
 # 宿主机 TCP BBR、4 MiB 套接字缓冲上限与 MTU 黑洞探测自动调优及 down 原样恢复
 mkdir -p "$T/proc/sys/net/core" "$T/proc/sys/net/ipv4" "$T/sysnet/xr0"

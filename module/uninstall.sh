@@ -125,8 +125,8 @@ fi
 ip link del xr1 2>/dev/null
 ndc ipfwd disable xrouter >/dev/null 2>&1
 ndc ipfwd disable xroute >/dev/null 2>&1
-# pref：固定热点网段、访问 VM 网段、Fake-IP、VPN 网段、VM 出网、全局接管（见 docs/xrouter-plan/04）
-for pref in 4790 4800 4801 4802 18800 18900 19050 19060 19100; do
+# pref：固定热点网段、访问 VM 网段、Fake-IP、VPN 网段、VM 出网、本地直连优先、全局接管（见 docs/xrouter-plan/04）
+for pref in 4790 4800 4801 4802 18800 18900 19050 19060 19080 19100; do
   while ip rule del pref "${pref}" 2>/dev/null; do :; done
   while ip -6 rule del pref "${pref}" 2>/dev/null; do :; done
 done

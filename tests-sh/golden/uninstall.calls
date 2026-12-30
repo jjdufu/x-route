@@ -1,8 +1,10 @@
 ip link del xr1
 ip rule del pref 4802
 ip rule del pref 19100
+ip rule del pref 19080
 ip route flush table 233
 ip -6 rule del pref 19100
+ip -6 rule del pref 19080
 ip -6 route flush table 233
 ip -6 rule del pref 19060
 ip -6 route flush table 235
@@ -60,8 +62,10 @@ ip link del xr0
 ip link del xr1
 ip rule del pref 4802
 ip rule del pref 19100
+ip rule del pref 19080
 ip route flush table 233
 ip -6 rule del pref 19100
+ip -6 rule del pref 19080
 ip -6 route flush table 233
 ip -6 rule del pref 19060
 ip -6 route flush table 235
@@ -197,6 +201,8 @@ ip rule del pref 19050
 ip -6 rule del pref 19050
 ip rule del pref 19060
 ip -6 rule del pref 19060
+ip rule del pref 19080
+ip -6 rule del pref 19080
 ip rule del pref 19100
 ip -6 rule del pref 19100
 ip route flush table 97 dev xr0
