@@ -68,6 +68,7 @@ write_ovpn_conf() { # $1=实例名 $2=源ovpn $3=配置ID（多配置模式）
     grep -qE '^[[:space:]]*sndbuf[[:space:]]' "$_src" || echo "sndbuf 2097152"
     grep -qE '^[[:space:]]*rcvbuf[[:space:]]' "$_src" || echo "rcvbuf 2097152"
     grep -qE '^[[:space:]]*txqueuelen[[:space:]]' "$_src" || echo "txqueuelen 1000"
+    grep -qE '^[[:space:]]*connect-retry[[:space:]]' "$_src" || echo "connect-retry 2 15"
   } > "${OVPN_DIR}/${_sec}.conf"
 }
 

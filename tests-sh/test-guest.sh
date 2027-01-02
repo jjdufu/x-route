@@ -504,20 +504,36 @@ echo "enable 504" > "$WL/ctl/host/openvpn.cmd"
 "$WL/libexec/xrouter-vpnsync" apply
 chk 'grep -qx "openvpn restart" "$WL/calls"'
 
-# 13h. 上游切换通知（handle_net_gen）：启动已有 net.gen 不误触；首次从空切换触发；断网（none）只清 conntrack 不重启；恢复时重启 OpenVPN（无 init 脚本回退 SIGHUP）
+# 13h. 上游切换通知（handle_net_gen）：启动已有 net.gen 不误触；首次从空切换触发；断网（none）清 conntrack 并暂停运行中 OpenVPN；恢复时自动拉起已启用配置（若断网期间被停用则不拉起；无 init 回退 SIGHUP）
 NG="$T/ng"; mkdir -p "$NG/bin" "$NG/ctl/host"
 printf '#!/bin/sh\necho "conntrack $*" >> "%s/calls"\n' "$NG" > "$NG/bin/conntrack"
 printf '#!/bin/sh\necho "logger $*" >> "%s/calls"\n' "$NG" > "$NG/bin/logger"
 printf '#!/bin/sh\n[ "$1" = openvpn ] && [ -s "%s/ovpn.pid" ] && cat "%s/ovpn.pid" && exit 0\nexit 1\n' "$NG" "$NG" > "$NG/bin/pidof"
-printf '#!/bin/sh\necho "init-ovpn $*" >> "%s/calls"\n' "$NG" > "$NG/init-ovpn"
+cat > "$NG/bin/uci" <<EOU
+#!/bin/sh
+[ "\$1" = -q ] && shift
+[ "\$1" = show ] && [ "\$2" = openvpn ] && cat "$NG/uci.ovpn" 2>/dev/null
+exit 0
+EOU
+cat > "$NG/init-ovpn" <<EOI
+#!/bin/sh
+echo "init-ovpn \$*" >> "$NG/calls"
+case "\$1" in
+  stop) : > "$NG/ovpn.pid" ;;
+  restart|start) echo 9999 > "$NG/ovpn.pid" ;;
+esac
+exit 0
+EOI
 chmod +x "$NG/bin/"* "$NG/init-ovpn"
 sed -n '/# net-gen-begin/,/# net-gen-end/p' "$VPN_INIT" > "$NG/netgen.sh"
 chk 'grep -q "handle_net_gen()" "$NG/netgen.sh" && grep -q "lastnetgen=\"\$(cat \"\${CTL}/host/net.gen\"" "$VPN_INIT"'
-# 启动前已有 net.gen -> 不误触；无文件起步后首次写入真实上游 -> 立即清 conntrack 并重启 OpenVPN；断网 none 只清 conntrack；恢复后再次重启
+# 启动前已有 net.gen -> 不误触；首次写入真实上游 -> 清 conntrack 并重启；断网 none -> 清 conntrack 并 stop；恢复 -> 即使 pid 为空也重启恢复
+echo "openvpn.xr_home.enabled='1'" > "$NG/uci.ovpn"
 echo 9999 > "$NG/ovpn.pid"
 cat > "$NG/run.sh" <<EONG
 CTL="$NG/ctl"
 INIT_OVPN="$NG/init-ovpn"
+ovpn_paused=0
 . "$NG/netgen.sh"
 echo "1 wlan0" > "\$CTL/host/net.gen"
 lastnetgen="\$(cat "\$CTL/host/net.gen" 2>/dev/null)"
@@ -533,13 +549,29 @@ handle_net_gen
 EONG
 PATH="$NG/bin:$PATH" sh "$NG/run.sh"
 chk '[ "$(grep -c "^conntrack -F$" "$NG/calls")" = 3 ]'
-chk '[ "$(grep -c "^init-ovpn restart$" "$NG/calls")" = 2 ]'
-chk 'grep -q "上游切换（1 rmnet_data4）" "$NG/calls" && grep -q "上游断开（2 none）" "$NG/calls" && grep -q "上游切换（3 wlan0）" "$NG/calls"'
-# 无 OpenVPN 运行时切网：只清 conntrack，不重启 OpenVPN
+chk '[ "$(grep -c "^init-ovpn stop$" "$NG/calls")" = 1 ] && [ "$(grep -c "^init-ovpn restart$" "$NG/calls")" = 2 ]'
+chk 'grep -q "上游切换（1 rmnet_data4）" "$NG/calls" && grep -q "上游断开（2 none），已清理 conntrack 并暂停隧道" "$NG/calls" && grep -q "上游切换（3 wlan0），已清理 conntrack 并恢复隧道" "$NG/calls"'
+# 断网期间用户把 OpenVPN 全部关闭后恢复网络：不得误拉起 OpenVPN
+: > "$NG/calls"; echo 9999 > "$NG/ovpn.pid"; echo "openvpn.xr_home.enabled='0'" > "$NG/uci.ovpn"
+cat > "$NG/run_dis.sh" <<EONG
+CTL="$NG/ctl"
+INIT_OVPN="$NG/init-ovpn"
+ovpn_paused=0
+. "$NG/netgen.sh"
+lastnetgen="3 wlan0"
+echo "4 none" > "\$CTL/host/net.gen"
+handle_net_gen
+echo "5 wlan0" > "\$CTL/host/net.gen"
+handle_net_gen
+EONG
+PATH="$NG/bin:$PATH" sh "$NG/run_dis.sh"
+chk '[ "$(grep -c "^init-ovpn stop$" "$NG/calls")" = 1 ] && [ "$(grep -c "^init-ovpn restart$" "$NG/calls")" = 0 ]'
+# 无 OpenVPN 运行时切网：只清 conntrack，不启停 OpenVPN
 : > "$NG/calls"; : > "$NG/ovpn.pid"
 cat > "$NG/run2.sh" <<EONG
 CTL="$NG/ctl"
 INIT_OVPN="$NG/init-ovpn"
+ovpn_paused=0
 . "$NG/netgen.sh"
 lastnetgen=""
 echo "4 rmnet_data4" > "\$CTL/host/net.gen"
@@ -554,6 +586,7 @@ echo "$hup_pid" > "$NG/ovpn.pid"
 cat > "$NG/run3.sh" <<EONG
 CTL="$NG/ctl"
 INIT_OVPN="$NG/no-such-init"
+ovpn_paused=0
 . "$NG/netgen.sh"
 lastnetgen="4 rmnet_data4"
 echo "5 wlan0" > "\$CTL/host/net.gen"
@@ -600,8 +633,9 @@ exit 0
 EON
 printf '#!/bin/sh\necho "conntrack $*" >> "%s/calls"\n' "$OC" > "$OC/bin/conntrack"
 chmod +x "$OC/bin/"*
-# xrouter-up.sh 写入 trusted_ip 到 <dev>.remote，xrouter-down.sh 清理它
-sed -e "s#/usr/libexec/xrouter-tunmtu#true#g" -e "s#/usr/libexec/xrouter-vpnstat#true#g" -e "s#/var/run/xrouter#$OC/ctl#g" "$ROOT/openwrt/files/etc/openvpn/xrouter-up.sh" > "$OC/up.sh"
+# xrouter-up.sh 写入 trusted_ip 到 <dev>.remote，且含 1 秒延迟补报；xrouter-down.sh 清理它
+chk 'grep -q "( sleep 1; /usr/libexec/xrouter-vpnstat )" "$ROOT/openwrt/files/etc/openvpn/xrouter-up.sh"'
+sed -e "s#/usr/libexec/xrouter-tunmtu#true#g" -e "s#/usr/libexec/xrouter-vpnstat#true#g" -e "s#/var/run/xrouter#$OC/ctl#g" -e "s#sleep 1#true#g" "$ROOT/openwrt/files/etc/openvpn/xrouter-up.sh" > "$OC/up.sh"
 sed -e "s#/usr/libexec/xrouter-tunmtu#true#g" -e "s#/usr/libexec/xrouter-vpnstat#true#g" -e "s#/var/run/xrouter#$OC/ctl#g" -e "s#sleep 1#true#g" "$ROOT/openwrt/files/etc/openvpn/xrouter-down.sh" > "$OC/dn.sh"
 chmod +x "$OC/up.sh" "$OC/dn.sh"
 dev=tun0 trusted_ip=203.0.113.10 XRG_TUN="$OC/tun" sh "$OC/up.sh"
@@ -627,6 +661,21 @@ chk '! grep -q "add element\|conntrack" "$OC/calls"'
 # 模拟 OpenClash 重启清空 @localnetwork（get element 失败）：自动补回全部 IP 并再清一次外层 UDP conntrack
 : > "$OC/calls"; : > "$OC/nft.rebuilt"; OC_VS; rm -f "$OC/nft.rebuilt"
 chk 'grep -qx "nft add element inet fw4 localnetwork { 203.0.113.10 }" "$OC/calls" && grep -qx "conntrack -D -p udp -d 203.0.113.10" "$OC/calls"'
+# ovpn-dco 对端超时（carrier=0 且 --persist-tun 保留 tun0）：回落 connecting、清空 routes 防 4801 黑洞，但保留服务器 @localnetwork 豁免
+echo 0 > "$OC/sys/tun0/carrier"
+: > "$OC/calls"; OC_VS
+chk '[ "$(cat "$OC/ctl/guest/openvpn.status")" = connecting ] && [ ! -s "$OC/ctl/guest/openvpn.routes" ]'
+chk '! grep -q "nft delete element inet fw4 localnetwork { 203.0.113.10 }" "$OC/calls"'
+# 重连成功（carrier=1）：恢复 up 与 routes；并发 5 路执行 xrouter-vpnstat 零 stderr 竞态且路由完整
+echo 1 > "$OC/sys/tun0/carrier"
+: > "$OC/err.log"
+OC_VS 2>>"$OC/err.log" & p1=$!
+OC_VS 2>>"$OC/err.log" & p2=$!
+OC_VS 2>>"$OC/err.log" & p3=$!
+OC_VS 2>>"$OC/err.log" & p4=$!
+OC_VS 2>>"$OC/err.log" & p5=$!
+wait "$p1" "$p2" "$p3" "$p4" "$p5"
+chk '[ ! -s "$OC/err.log" ] && [ "$(cat "$OC/ctl/guest/openvpn.status")" = up ] && grep -qx "10.58.88.0/24" "$OC/ctl/guest/openvpn.routes"'
 # OpenVPN 全部停止：down 删 .remote，且 @localnetwork 中的服务器 IP 被清掉
 dev=tun0 XRG_TUN="$OC/tun" sh "$OC/dn.sh"
 chk '[ ! -e "$OC/tun/tun0.remote" ]'
@@ -635,12 +684,74 @@ rm -rf "$OC/sys/tun0" "$OC/ovpn.up"
 chk 'grep -qx "nft delete element inet fw4 localnetwork { 203.0.113.10 }" "$OC/calls" && grep -qx "nft delete element inet fw4 localnetwork { 203.0.113.30 }" "$OC/calls"'
 chk 'grep -qx "net.core.rmem_max=2097152" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.core.wmem_max=2097152" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
 chk 'grep -qx "net.ipv4.tcp_rmem=4096 131072 4194304" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.ipv4.tcp_wmem=4096 65536 4194304" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf" && grep -qx "net.ipv4.tcp_mtu_probing=1" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
-chk 'grep -qx "sndbuf 2097152" "$WL/ovpn/xr_home.conf" && grep -qx "rcvbuf 2097152" "$WL/ovpn/xr_home.conf" && grep -qx "txqueuelen 1000" "$WL/ovpn/xr_home.conf"'
+chk 'grep -qx "net.netfilter.nf_conntrack_tcp_be_liberal=1" "$ROOT/openwrt/files/etc/sysctl.d/12-xrouter.conf"'
+chk 'grep -q "nf_conntrack_tcp_be_liberal" "$ROOT/openwrt/files/etc/init.d/xrouter-tune" && grep -q "nf_conntrack_tcp_be_liberal" "$VPN_INIT"'
+chk 'grep -qx "sndbuf 2097152" "$WL/ovpn/xr_home.conf" && grep -qx "rcvbuf 2097152" "$WL/ovpn/xr_home.conf" && grep -qx "txqueuelen 1000" "$WL/ovpn/xr_home.conf" && grep -qx "connect-retry 2 15" "$WL/ovpn/xr_home.conf"'
+# 用户 .ovpn 自带 connect-retry 时不得覆盖
+printf 'client\nremote 198.51.100.99 1194\nconnect-retry 5 30\n' > "$WL/ctl/host/vpn/home.ovpn"
+echo "enable 505" > "$WL/ctl/host/openvpn.cmd"
+"$WL/libexec/xrouter-vpnsync" apply
+chk '! grep -qx "connect-retry 2 15" "$WL/ovpn/xr_home.conf"'
 
-# 14. xrouter-net 生成单臂 NAT 与未路由私网/CGNAT/ULA 折返快速拒绝规则（xrouter-priv-guard.nft）
+# 13j. 客侧本地退让网段同步（handle_local_routes）：以 metric 50 指向 eth0 网关压过 OpenVPN metric 200，切换后自动撤销；xrouter-diag 不误脱敏 metric 50 主机路由
+LR="$T/lr"; mkdir -p "$LR/bin" "$LR/ctl/host"
+printf '#!/bin/sh\necho "ip $*" >> "%s/ip.calls"\n' "$LR" > "$LR/bin/ip"
+cat > "$LR/bin/uci" <<'EOL'
+#!/bin/sh
+[ "$1" = -q ] && shift
+case "$2" in
+  network.lan.gateway) echo "172.29.233.1" ;;
+  network.lan.ip6gw) echo "fd7a:7872:e9::1" ;;
+esac
+exit 0
+EOL
+chmod +x "$LR/bin/"*
+sed -n '/# local-routes-begin/,/# local-routes-end/p' "$VPN_INIT" > "$LR/localrt.sh"
+cat > "$LR/run.sh" <<EOLR
+CTL="$LR/ctl"
+lastlocalrt=""
+. "$LR/localrt.sh"
+printf '192.168.50.0/24\n2001:db8:50::/64\n' > "\$CTL/host/local.routes"
+handle_local_routes
+handle_local_routes
+printf '192.168.31.0/24\n' > "\$CTL/host/local.routes"
+handle_local_routes
+: > "\$CTL/host/local.routes"
+handle_local_routes
+EOLR
+PATH="$LR/bin:$PATH" sh "$LR/run.sh"
+chk 'grep -qx "ip -4 route replace 192.168.50.0/24 via 172.29.233.1 dev eth0 metric 50" "$LR/ip.calls"'
+chk 'grep -qx "ip -6 route replace 2001:db8:50::/64 via fd7a:7872:e9::1 dev eth0 metric 50" "$LR/ip.calls"'
+chk '[ "$(grep -c "replace 192.168.50.0/24" "$LR/ip.calls")" = 1 ]'
+chk 'grep -qx "ip -4 route del 192.168.50.0/24 dev eth0 metric 50" "$LR/ip.calls" && grep -qx "ip -6 route del 2001:db8:50::/64 dev eth0 metric 50" "$LR/ip.calls"'
+chk 'grep -qx "ip -4 route replace 192.168.31.0/24 via 172.29.233.1 dev eth0 metric 50" "$LR/ip.calls" && grep -qx "ip -4 route del 192.168.31.0/24 dev eth0 metric 50" "$LR/ip.calls"'
+# xrouter-diag 不误脱敏 metric 50 的本地主机直连路由，仍脱敏真实 VPN 服务器主机路由
+cat > "$T/diagbin/uci" <<'EODU'
+#!/bin/sh
+[ "$1" = -q ] && shift
+[ "$2" = network.lan.gateway ] && echo "172.29.233.1"
+exit 0
+EODU
+cat > "$T/diagbin/ip" <<'EODI'
+#!/bin/sh
+case "$*" in
+  "-4 route"|"-4 route show")
+    printf '%s\n' \
+      "default via 172.29.233.1 dev eth0 proto static" \
+      "192.168.50.21 via 172.29.233.1 dev eth0 metric 50" \
+      "203.0.113.88 via 172.29.233.1 dev eth0"
+    ;;
+esac
+exit 0
+EODI
+chmod +x "$T/diagbin/uci" "$T/diagbin/ip"
+PATH="$T/diagbin:$PATH" sh "$LX/xrouter-diag" > "$T/diag3.out" 2>&1
+chk 'grep -q "192.168.50.21 via 172.29.233.1 dev eth0 metric 50" "$T/diag3.out" && ! grep -q "203.0.113.88" "$T/diag3.out"'
+
+# 14. xrouter-net 清除 firewall.lan.masq/masq6、生成单臂 NAT 与孤儿 TCP RST + 未路由私网/CGNAT/ULA 快速拒绝规则（xrouter-priv-guard.nft）
 XN="$T/xn"; mkdir -p "$XN/bin" "$XN/nft.d"
 printf 'console=ttyS0 xr.ip=172.29.233.254/24 xr.gw=172.29.233.1 xr.dns=223.5.5.5 xr.ip6=fd7a:7872:e9::254/64 xr.gw6=fd7a:7872:e9::1\n' > "$XN/cmdline"
-printf '#!/bin/sh\nexit 0\n' > "$XN/bin/uci"
+printf '#!/bin/sh\necho "uci $*" >> "%s/uci.calls"\nexit 0\n' "$XN" > "$XN/bin/uci"
 printf '#!/bin/sh\nexit 0\n' > "$XN/bin/resize2fs"
 chmod +x "$XN/bin/uci" "$XN/bin/resize2fs"
 sed -e "s#/proc/cmdline#$XN/cmdline#g" "$ROOT/openwrt/files/etc/init.d/xrouter-net" > "$XN/xrouter-net.sh"
@@ -650,8 +761,10 @@ sed -e "s#/proc/cmdline#$XN/cmdline#g" "$ROOT/openwrt/files/etc/init.d/xrouter-n
   . "$XN/xrouter-net.sh"
   start
 )
+chk 'grep -qx "uci -q delete firewall.lan.masq" "$XN/uci.calls" && grep -qx "uci -q delete firewall.lan.masq6" "$XN/uci.calls"'
 chk '[ -s "$XN/nft.d/xrouter-onelink.nft" ] && [ -s "$XN/nft.d/xrouter-priv-guard.nft" ]'
 chk 'grep -q "chain xrouter_priv_guard {" "$XN/nft.d/xrouter-priv-guard.nft"'
+chk 'grep -q "iifname { \"eth0\", \"eth1\" } ct state new meta l4proto tcp tcp flags & (syn | rst) == 0 reject with tcp reset" "$XN/nft.d/xrouter-priv-guard.nft"'
 chk 'grep -q "iifname \"eth0\" oifname \"eth0\" ip daddr != 172.29.233.0/24 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } meta l4proto tcp reject with tcp reset" "$XN/nft.d/xrouter-priv-guard.nft"'
 chk 'grep -q "iifname \"eth0\" oifname \"eth0\" ip6 daddr != fd7a:7872:e9::/64 ip6 daddr fc00::/7 meta l4proto tcp reject with tcp reset" "$XN/nft.d/xrouter-priv-guard.nft"'
 

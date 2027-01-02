@@ -15,6 +15,30 @@ ST="${CTL}/guest"
 [ -d "$CTL" ] || ST="${TMP}-guest"
 mkdir -p "$ST" "$TMP"
 
+LOCK="${TMP}/.lock"
+WORK="${TMP}/work.$$"
+LOCKED=0
+trap 'rm -rf "$WORK"; if [ "$LOCKED" = 1 ]; then LOCKED=0; rm -rf "$LOCK"; fi' EXIT INT TERM
+
+_i=0
+while ! mkdir "$LOCK" 2>/dev/null; do
+  _p="$(cat "$LOCK/pid" 2>/dev/null)"
+  if [ -n "$_p" ] && ! kill -0 "$_p" 2>/dev/null; then
+    rm -rf "$LOCK" 2>/dev/null || true
+    continue
+  fi
+  _i=$((_i + 1))
+  if [ -z "$_p" ] && [ "$_i" -ge 30 ]; then
+    rm -rf "$LOCK" 2>/dev/null || true
+    continue
+  fi
+  [ "$_i" -ge 50 ] && exit 0
+  sleep 0.1 2>/dev/null || sleep 1
+done
+LOCKED=1
+echo "$$" > "$LOCK/pid"
+mkdir -p "$WORK"
+
 routes_of() { # $1=DEV（去重，避免内核直连路由与服务端推送同网段重复出现）
   for fam in -4 -6; do
     ip $fam route show dev "$1" 2>/dev/null | awk '{print $1}' | while read -r c; do
@@ -44,17 +68,17 @@ is_public_v4() {
 openvpn_live_remotes() {
   _pids="$(pidof openvpn 2>/dev/null)" || return 0
   [ -n "$_pids" ] || return 0
-  : > "$TMP/ovpn_inodes"
+  : > "$WORK/ovpn_inodes"
   for _p in $_pids; do
     for _fd in "${PROC}/${_p}/fd"/*; do
       [ -L "$_fd" ] || continue
       _t="$(readlink "$_fd" 2>/dev/null || true)"
       case "$_t" in
-        socket:\[*\]) _ino="${_t#socket:\[}"; echo "${_ino%\]}" >> "$TMP/ovpn_inodes" ;;
+        socket:\[*\]) _ino="${_t#socket:\[}"; echo "${_ino%\]}" >> "$WORK/ovpn_inodes" ;;
       esac
     done
   done
-  [ -s "$TMP/ovpn_inodes" ] || return 0
+  [ -s "$WORK/ovpn_inodes" ] || return 0
   for _nf in "${PROC}/net/udp" "${PROC}/net/tcp"; do
     [ -r "$_nf" ] || continue
     awk '
@@ -67,47 +91,47 @@ openvpn_live_remotes() {
         if (length(h) == 8 && h != "00000000")
           printf "%d.%d.%d.%d\n", h2(substr(h, 7, 2)), h2(substr(h, 5, 2)), h2(substr(h, 3, 2)), h2(substr(h, 1, 2))
       }
-    ' "$TMP/ovpn_inodes" "$_nf" 2>/dev/null
+    ' "$WORK/ovpn_inodes" "$_nf" 2>/dev/null
   done
 }
 
 # 收集运行中 OpenVPN 的外层服务器公网 IPv4（仅用于 OpenClash 豁免，绝不上报给手机避免路由环路）
 collect_openclash_remotes() {
-  : > "$TMP/oc_remotes.raw"
+  : > "$WORK/oc_remotes.raw"
   if [ "$n" -eq 0 ] && ! pidof openvpn >/dev/null 2>&1; then
-    : > "$TMP/oc_remotes"
+    : > "$WORK/oc_remotes"
     return 0
   fi
   for _rf in "${TUN}"/*.remote; do
     [ -f "$_rf" ] || continue
     while read -r _ip; do
-      is_public_v4 "$_ip" && echo "$_ip" >> "$TMP/oc_remotes.raw"
+      is_public_v4 "$_ip" && echo "$_ip" >> "$WORK/oc_remotes.raw"
     done < "$_rf"
   done
   for _cf in "${OVPN_DIR}"/*.conf "${OVPN_DIR}"/*.ovpn; do
     [ -f "$_cf" ] || continue
     awk '$1 == "remote" && $2 != "" { print $2 }' "$_cf" 2>/dev/null | while read -r _ip; do
-      is_public_v4 "$_ip" && echo "$_ip" >> "$TMP/oc_remotes.raw"
+      is_public_v4 "$_ip" && echo "$_ip" >> "$WORK/oc_remotes.raw"
     done
   done
   openvpn_live_remotes | while read -r _ip; do
-    is_public_v4 "$_ip" && echo "$_ip" >> "$TMP/oc_remotes.raw"
+    is_public_v4 "$_ip" && echo "$_ip" >> "$WORK/oc_remotes.raw"
   done
-  awk '!seen[$0]++' "$TMP/oc_remotes.raw" > "$TMP/oc_remotes"
-  rm -f "$TMP/oc_remotes.raw"
+  awk '!seen[$0]++' "$WORK/oc_remotes.raw" > "$WORK/oc_remotes"
+  rm -f "$WORK/oc_remotes.raw"
 }
 
 # OpenClash 的 @localnetwork 默认只豁免私网段；同步 OpenVPN 推送的公网路由及外层 VPN 服务器 IPv4，
 # 避免企业公网网关与 OpenVPN 外层加密 UDP/TCP 隧道被 OpenClash 劫持进用户态 utun 导致丢包降速与重启断流
 sync_openclash_routes() {
   collect_openclash_remotes
-  : > "$TMP/oc_want.raw"
+  : > "$WORK/oc_want.raw"
   while read -r _rt; do
-    is_public_v4 "$_rt" && echo "$_rt" >> "$TMP/oc_want.raw"
-  done < "$TMP/routes"
-  cat "$TMP/oc_remotes" >> "$TMP/oc_want.raw"
-  awk 'NF && !seen[$0]++' "$TMP/oc_want.raw" > "$TMP/oc_want"
-  rm -f "$TMP/oc_want.raw"
+    is_public_v4 "$_rt" && echo "$_rt" >> "$WORK/oc_want.raw"
+  done < "$WORK/routes"
+  cat "$WORK/oc_remotes" >> "$WORK/oc_want.raw"
+  awk 'NF && !seen[$0]++' "$WORK/oc_want.raw" > "$WORK/oc_want"
+  rm -f "$WORK/oc_want.raw"
   if ! pidof clash clash_meta mihomo >/dev/null 2>&1; then
     if [ -s "$TMP/oc_have" ] && nft list set inet fw4 localnetwork >/dev/null 2>&1; then
       while read -r _old; do
@@ -117,77 +141,82 @@ sync_openclash_routes() {
     rm -f "$TMP/oc_have"
     return 0
   fi
-  [ -s "$TMP/oc_want" ] || [ -s "$TMP/oc_have" ] || return 0
+  [ -s "$WORK/oc_want" ] || [ -s "$TMP/oc_have" ] || return 0
   nft list set inet fw4 localnetwork >/dev/null 2>&1 || { rm -f "$TMP/oc_have"; return 0; }
-  _first="$(head -n 1 "$TMP/oc_want" 2>/dev/null)"
+  _first="$(head -n 1 "$WORK/oc_want" 2>/dev/null)"
   _rebuilt=0
   if [ -n "$_first" ] && ! nft get element inet fw4 localnetwork "{ $_first }" >/dev/null 2>&1; then
     _rebuilt=1
   fi
-  if [ "$_rebuilt" = 0 ] && cmp -s "$TMP/oc_want" "$TMP/oc_have" 2>/dev/null; then
+  if [ "$_rebuilt" = 0 ] && cmp -s "$WORK/oc_want" "$TMP/oc_have" 2>/dev/null; then
     return 0
   fi
   if [ -s "$TMP/oc_have" ]; then
     while read -r _old; do
       [ -n "$_old" ] || continue
-      grep -qxF "$_old" "$TMP/oc_want" 2>/dev/null || nft delete element inet fw4 localnetwork "{ $_old }" 2>/dev/null || true
+      grep -qxF "$_old" "$WORK/oc_want" 2>/dev/null || nft delete element inet fw4 localnetwork "{ $_old }" 2>/dev/null || true
     done < "$TMP/oc_have"
   fi
   while read -r _new; do
     [ -n "$_new" ] || continue
     nft add element inet fw4 localnetwork "{ $_new }" 2>/dev/null || true
-  done < "$TMP/oc_want"
+  done < "$WORK/oc_want"
   # 首次加入外层 VPN 服务器 IP 或 OpenClash 重建集合后，清掉发往该服务器的旧 UDP conntrack，让 ovpn-dco 立即脱离 utun 直出 eth0
-  if [ -s "$TMP/oc_remotes" ] && command -v conntrack >/dev/null 2>&1; then
+  if [ -s "$WORK/oc_remotes" ] && command -v conntrack >/dev/null 2>&1; then
     while read -r _rem; do
       [ -n "$_rem" ] || continue
       if [ "$_rebuilt" = 1 ] || ! grep -qxF "$_rem" "$TMP/oc_have" 2>/dev/null; then
         conntrack -D -p udp -d "$_rem" >/dev/null 2>&1 || true
       fi
-    done < "$TMP/oc_remotes"
+    done < "$WORK/oc_remotes"
   fi
-  cp -f "$TMP/oc_want" "$TMP/oc_have"
+  cp -f "$WORK/oc_want" "$TMP/oc_have"
 }
 
-: > "$TMP/tunnels"; : > "$TMP/routes.raw"; : > "$TMP/addr"; : > "$TMP/if"
+: > "$WORK/tunnels"; : > "$WORK/routes.raw"; : > "$WORK/addr"; : > "$WORK/if"
 n=0
 for d in "${SYS}"/tun*; do
   [ -d "$d" ] || continue
+  # ovpn-dco 对端超时删 peer 但 --persist-tun 保留 tun 设备时会拉低载波（carrier=0）；
+  # 此时隧道已不可达，跳过该设备避免手机侧继续保留 4801 黑洞路由，并让状态回落为 connecting
+  if [ -r "$d/carrier" ] && [ "$(cat "$d/carrier" 2>/dev/null)" = 0 ]; then
+    continue
+  fi
   dev="${d##*/}"; n=$((n + 1))
   addr="$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{print $4; exit}')"
   [ -n "$addr" ] || addr="$(ip -6 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4; exit}')"
   name="$(cat "${TUN}/${dev}.name" 2>/dev/null)"; [ -n "$name" ] || name="$dev"
   r="$(routes_of "$dev")"
-  [ -n "$r" ] && echo "$r" >> "$TMP/routes.raw"
-  echo "${dev}|${name}|${addr}|$(cat "$d/mtu" 2>/dev/null)|$(echo "$r" | tr '\n' ',' | sed 's/,*$//')" >> "$TMP/tunnels"
-  [ "$n" = 1 ] && { echo "$addr" > "$TMP/addr"; echo "$dev" > "$TMP/if"; }
+  [ -n "$r" ] && echo "$r" >> "$WORK/routes.raw"
+  echo "${dev}|${name}|${addr}|$(cat "$d/mtu" 2>/dev/null)|$(echo "$r" | tr '\n' ',' | sed 's/,*$//')" >> "$WORK/tunnels"
+  [ "$n" = 1 ] && { echo "$addr" > "$WORK/addr"; echo "$dev" > "$WORK/if"; }
 done
 for _rf in "${TUN}"/*.remote; do
   [ -f "$_rf" ] || continue
   _rdev="${_rf##*/}"; _rdev="${_rdev%.remote}"
   [ -d "${SYS}/${_rdev}" ] || rm -f "$_rf"
 done
-awk '!seen[$0]++' "$TMP/routes.raw" > "$TMP/routes"
-rm -f "$TMP/routes.raw"
+awk '!seen[$0]++' "$WORK/routes.raw" > "$WORK/routes"
+rm -f "$WORK/routes.raw"
 sync_openclash_routes
 if [ "$n" -gt 0 ]; then
-  echo up > "$TMP/status"
+  echo up > "$WORK/status"
 elif pidof openvpn >/dev/null 2>&1; then
-  echo connecting > "$TMP/status"
+  echo connecting > "$WORK/status"
 else
-  echo down > "$TMP/status"
+  echo down > "$WORK/status"
 fi
 
-: > "$TMP/connecting"
-for p in /proc/[0-9]*/cmdline; do
+: > "$WORK/connecting"
+for p in "${PROC}"/[0-9]*/cmdline; do
   [ -r "$p" ] || continue
-  tr '\0' ' ' < "$p" 2>/dev/null | sed -n \
+  { tr '\0' ' ' < "$p"; } 2>/dev/null | sed -n \
     -e 's#.*--syslog openvpn(\([A-Za-z0-9_]*\)).*#\1#p' \
     -e 's#.*openvpn.*/etc/openvpn/\([A-Za-z0-9_]*\)\.\(conf\|ovpn\).*#\1#p' | sed 's/^xr_//'
-done | awk 'NF && $0 != "xrouter" && !seen[$0]++' | sort > "$TMP/connecting"
+done | awk 'NF && $0 != "xrouter" && !seen[$0]++' | sort > "$WORK/connecting"
 
 for f in status addr if routes tunnels connecting; do
-  cmp -s "$TMP/$f" "$ST/openvpn.$f" 2>/dev/null && continue
-  cp -f "$TMP/$f" "$ST/openvpn.$f.tmp" && mv -f "$ST/openvpn.$f.tmp" "$ST/openvpn.$f"
+  cmp -s "$WORK/$f" "$ST/openvpn.$f" 2>/dev/null && continue
+  cp -f "$WORK/$f" "$ST/openvpn.$f.tmp.$$" && mv -f "$ST/openvpn.$f.tmp.$$" "$ST/openvpn.$f"
 done
 exit 0

@@ -340,15 +340,25 @@ chk 'grep -q "^ip route replace 192.168.49.0/24 proto kernel scope link src 192.
 chk 'grep -q "^ip -6 route replace fe80::/64 proto static metric 1024 pref medium dev p2p0 table 233$" "$MOCK/calls"'
 chk '! grep -qx "192.168.49.0/24" "$RUN/routes.active" && grep -qx "10.58.88.0/24" "$RUN/routes.active"'
 chk 'grep -q "^192.168.49.0/24	local	192.168.49.115/24$" "$RUN/routes.rejected" && grep -q "^ip rule del pref 4801 to 192.168.49.0/24$" "$MOCK/calls"'
+chk '[ ! -s "$RUN/guest/host/local.routes" ]'
 # 3) 停车断开 P2P：同网段 OpenVPN 路由自动恢复，仍不递增 net.gen
 echo "192.168.44.0/24 dev wlan1 proto static scope link" > "$MOCK/lnroutes"
 rm -f "$MOCK/rt6.local_network" "$MOCK/addr.p2p0" "$MOCK/devrt.p2p0" "$MOCK/devrt6.local_network.p2p0"
 : > "$MOCK/calls"; $NET sync
 chk 'grep -qx "192.168.49.0/24" "$RUN/routes.active" && grep -q "VPN 路由 192.168.49.0/24 已恢复经 VPN" "$LOG"'
 chk '[ "$(cat "$RUN/net.local")" = "$local_before" ] && [ "$(cat "$RUN/net.gen")" = "$gen_p2p0" ]'
+# 4) 办公室 Wi-Fi 同网段退让同步给客机 host/local.routes，切回蜂窝后自动清空，down 时彻底清理
+printf '%s\n' "10.58.88.0/24" "192.168.50.0/24" > "$RUN/guest/guest/openvpn.routes"
+echo "2: wlan0    inet 192.168.50.189/24 scope global wlan0" > "$MOCK/addr.wlan0"
+echo "11000:	from all fwmark 0x0/0xffff iif lo lookup wlan0" > "$MOCK/iprule"
+$NET sync
+chk 'grep -qx "192.168.50.0/24" "$RUN/guest/host/local.routes" && ! grep -qx "192.168.50.0/24" "$RUN/routes.active"'
+echo "11000:	from all fwmark 0x0/0xffff iif lo lookup rmnet_data2" > "$MOCK/iprule"
+$NET sync
+chk '[ ! -s "$RUN/guest/host/local.routes" ] && grep -qx "192.168.50.0/24" "$RUN/routes.active"'
 : > "$RUN/guest/guest/openvpn.routes"
 $NET down
-chk '[ ! -e "$RUN/net.gen" ] && [ ! -e "$RUN/net.local" ] && [ ! -e "$RUN/guest/host/net.gen" ]'
+chk '[ ! -e "$RUN/net.gen" ] && [ ! -e "$RUN/net.local" ] && [ ! -e "$RUN/guest/host/net.gen" ] && [ ! -e "$RUN/guest/host/local.routes" ]'
 
 # 宿主机 TCP BBR、4 MiB 套接字缓冲上限与 MTU 黑洞探测自动调优及 down 原样恢复
 mkdir -p "$T/proc/sys/net/core" "$T/proc/sys/net/ipv4" "$T/sysnet/xr0"

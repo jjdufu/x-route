@@ -34,8 +34,8 @@ use crate::net::ipv6::{
 };
 use crate::net::tune::{restore_host_tcp, tune_host_tcp};
 use crate::net::vpn_routes::{
-    is_p2p_iface, local_net_fingerprint, local_net_ifaces, routes_clear, routes_file_cksum,
-    routes_reassert, routes_sync, tether_ifaces,
+    cksum_crc_like, is_p2p_iface, local_net_fingerprint, local_net_ifaces, routes_clear,
+    routes_file_cksum, routes_reassert, routes_sync, tether_ifaces,
 };
 use crate::out::emit;
 use crate::sys::exec::note_exec_result;
@@ -1497,6 +1497,7 @@ pub(crate) fn up(env: &Env) -> i32 {
     let cfg = Config::load(env);
     let ctx = NetCtx::new(env, &cfg);
     let run = env.run_dir();
+    stop_watch(env, &cfg);
 
     let Some(ip4_cidr) = setup_xr0(&ctx) else {
         return 1;
@@ -1884,7 +1885,31 @@ fn dlog_env_net(env: &Env, msg: &str) {
     dlog(env, &cfg, "net", msg);
 }
 
-/// `xr net watch`：`xr0` 存在期间通过 `ip monitor` 秒级响应路由/策略规则变化，同时每 10 秒兜底对账并补齐被外部删除的规则。
+/// 检查客机侧文件（`openvpn.routes` 与 `ipv6`）是否相对上次对账发生变化；纯文件读取，不派生子进程。
+fn guest_state_changed(env: &Env) -> bool {
+    let run = env.run_dir();
+    let routes_ck = fs::read(run.join("guest/guest/openvpn.routes"))
+        .map_or_else(|_| "none".to_owned(), |bytes| cksum_crc_like(&bytes));
+    let prev_ck = fs::read_to_string(run.join("vpn.cksum")).unwrap_or_default();
+    if routes_ck != prev_ck.trim() {
+        return true;
+    }
+    let want_v6 = if vm_v6(env) { "1" } else { "" };
+    let prev_v6 = fs::read_to_string(run.join("net.v6")).unwrap_or_default();
+    want_v6 != prev_v6.trim()
+}
+
+/// 分段休眠 1 秒，期间收到终止标志立即提前返回。
+fn sleep_interruptible(term: &AtomicBool) {
+    for _ in 0_u8..10_u8 {
+        if term.load(Ordering::Relaxed) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `xr net watch`：`xr0` 存在期间通过 `ip monitor` 秒级响应路由/策略规则变化，1 秒内检测客机路由与 `IPv6` 状态变化，同时每 10 秒兜底对账并补齐被外部删除的规则。
 #[must_use]
 pub(crate) fn watch(env: &Env) -> i32 {
     let term = Arc::new(AtomicBool::new(false));
@@ -1904,7 +1929,7 @@ pub(crate) fn watch(env: &Env) -> i32 {
             }
             Err(mpsc::RecvTimeoutError::Timeout) => false,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                thread::sleep(Duration::from_secs(1));
+                sleep_interruptible(&term);
                 false
             }
         };
@@ -1912,7 +1937,7 @@ pub(crate) fn watch(env: &Env) -> i32 {
             break;
         }
         let due_periodic = last_reassert.elapsed() >= Duration::from_secs(10);
-        if woke_by_event || due_periodic {
+        if woke_by_event || due_periodic || guest_state_changed(env) {
             watch_tick(env, due_periodic);
             if due_periodic {
                 last_reassert = Instant::now();
@@ -1928,7 +1953,8 @@ pub(crate) fn watch(env: &Env) -> i32 {
 
 /// 通知对账循环退出并短暂等待其结束；`pid` 文件存在但进程已不在时记一条调试日志。
 fn stop_watch(env: &Env, cfg: &Config) {
-    let Ok(pid_raw) = fs::read_to_string(env.run_dir().join("net_watch.pid")) else {
+    let pid_file = env.run_dir().join("net_watch.pid");
+    let Ok(pid_raw) = fs::read_to_string(&pid_file) else {
         return;
     };
     let pid_s = pid_raw.trim();
@@ -1939,6 +1965,7 @@ fn stop_watch(env: &Env, cfg: &Config) {
             "net",
             &format!("net_watch（pid {pid_s}）已不在，无需停止"),
         );
+        fsx::remove_logged(env, &pid_file);
         return;
     }
     for _ in 0_u32..40_u32 {
@@ -1947,6 +1974,7 @@ fn stop_watch(env: &Env, cfg: &Config) {
         }
         thread::sleep(Duration::from_millis(50));
     }
+    fsx::remove_logged(env, &pid_file);
 }
 
 /// 摘除并删除 `IPv4` 的 `XR_FWD`/`XR_NAT`/`XR_DNS` 链，并按上次记录的出口撤销 `ndc ipfwd` 转发。
@@ -2023,6 +2051,7 @@ fn clear_net_state(env: &Env) {
         "routes.active",
         "routes.rejected",
         "guest/host/net.gen",
+        "guest/host/local.routes",
         "ip_forward.orig",
         "tether_offload.orig",
         "tcp_cc.orig",

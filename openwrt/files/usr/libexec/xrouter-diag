@@ -6,13 +6,13 @@ s() { echo "## $*"; "$@" 2>&1; echo; }
 vpn_hosts() {
   for _f in /etc/openvpn/*.ovpn /etc/openvpn/*.conf; do [ -f "$_f" ] && awk '$1=="remote" && $2!="" {print $2}' "$_f"; done
   gw="$(uci -q get network.lan.gateway)"
-  # OpenVPN 为服务器加的主机路由：<IP> via <手机网关> dev eth0
-  [ -n "$gw" ] && ip -4 route show 2>/dev/null | awk -v g="$gw" '$2=="via" && $3==g && $1!="default" && $1 !~ /\// {print $1}'
+  # OpenVPN 为服务器加的主机路由：<IP> via <手机网关> dev eth0（排除 metric 50 的手机本地子网直连退让路由）
+  [ -n "$gw" ] && ip -4 route show 2>/dev/null | awk -v g="$gw" '$2=="via" && $3==g && $1!="default" && $1 !~ /\// && $0 !~ / metric 50( |$)/ {print $1}'
   logread 2>/dev/null | sed -n 's/.*\[AF_INET6\{0,1\}\]\([0-9a-fA-F.:]*[0-9a-fA-F]\).*/\1/p' | sed 's/:[0-9]*$//' | sort -u
 }
 
 redact() {
-  f=/tmp/xrouter-redact.sed
+  f="/tmp/xrouter-redact.$$.sed"
   cat > "$f" <<'SED'
 s#[a-zA-Z][a-zA-Z0-9+.-]*://(\[[0-9a-fA-F:.]+\][^][:space:]"<>]*|[^][[:space:]"<>]*)#<URL>#g
 /-----BEGIN/,/-----END/{/-----END/!d;s/.*/<已隐去证书或密钥>/;}

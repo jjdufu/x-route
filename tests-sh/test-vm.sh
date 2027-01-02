@@ -27,7 +27,7 @@ golden_args() { sed -e "s#$T#@T@#g" -e "s#$ROOT#@ROOT@#g" -e 's/xr\.time=[0-9]*/
   if [ -n "${XR_GOLDEN_RECORD:-}" ]; then mkdir -p "$GOLD"; cp "$T/args.cur" "$GOLD/crosvm-$1.args"
   elif ! diff -u "$GOLD/crosvm-$1.args" "$T/args.cur"; then echo "FAIL: crosvm 参数金样 $1"; fail=1; fi; }
 # 启动前清理的客侧控制文件（vm.rs 启动流程中的清理列表）
-GUEST_STALE="host/ipv6.cmd guest/ipv6 host/diag.cmd guest/diag.txt host/hotspot.cmd guest/hotspot host/acct.cmd guest/acct guest/openclash.status guest/openvpn.tunnels guest/openvpn.status guest/openvpn.addr guest/openvpn.routes"
+GUEST_STALE="host/ipv6.cmd guest/ipv6 host/diag.cmd guest/diag.txt host/hotspot.cmd guest/hotspot host/acct.cmd guest/acct host/local.routes guest/openclash.status guest/openvpn.tunnels guest/openvpn.status guest/openvpn.addr guest/openvpn.routes"
 
 # 1. 正常启动 -> 就绪 -> 稳定 -> last_good（且刷新 host/time、清理上一次客侧 openvpn 残留）
 mkdir -p "$RUN/guest/host" "$RUN/guest/guest"

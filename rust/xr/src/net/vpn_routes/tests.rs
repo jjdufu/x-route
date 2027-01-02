@@ -574,3 +574,102 @@ fn local_net_fingerprint_tracks_p2p_and_ignores_expires() -> Result<(), Failure>
         "p2p0 断开后恢复空指纹",
     )
 }
+
+/// 上游网段与 `OpenVPN` 路由冲突时把更窄的冲突网络写入 `guest/host/local.routes`，涵盖超网、`/32` 主机路由与 `IPv6`，排除 `p2p*` 与链路本地地址，切网后清空。
+///
+/// # Errors
+///
+/// 准备文件失败或任一检查不成立时返回 [`Failure`]。
+#[test]
+fn routes_sync_writes_and_clears_guest_local_routes() -> Result<(), Failure> {
+    let (_tmp, env) = setup()?;
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+    let host_dir = env.run_dir().join("guest/host");
+    ensure_ok(fs::create_dir_all(&host_dir), "建 guest/host")?;
+    let local_file = host_dir.join("local.routes");
+
+    // 办公室 Wi-Fi：192.168.50.189/24 + 2001:db8:50::10/64 + fe80::1/64；同时开 p2p0=192.168.43.71/24
+    put(
+        &env.sysbin.join("addr.wlan0"),
+        "3: wlan0    inet 192.168.50.189/24 scope global wlan0\n",
+    )?;
+    put(
+        &env.sysbin.join("addr6.wlan0"),
+        "3: wlan0    inet6 2001:db8:50::10/64 scope global\n\
+         3: wlan0    inet6 fe80::1/64 scope link\n",
+    )?;
+    put(
+        &env.sysbin.join("tether"),
+        "192.168.43.0/24 dev p2p0 proto static scope link\n",
+    )?;
+    put(
+        &env.sysbin.join("addr.p2p0"),
+        "11: p2p0    inet 192.168.43.71/24 scope global p2p0\n",
+    )?;
+    // OpenVPN 推送：精确同网段 /24、更窄主机路由 /32、超网 /16、IPv6 同网段、与 p2p0 冲突的网段、无冲突网段
+    put(
+        &guest_routes_file(&ctx),
+        "10.58.88.0/24\n192.168.50.0/24\n192.168.50.21/32\n192.168.0.0/16\n2001:db8:50::/64\n192.168.43.0/24\n",
+    )?;
+    super::routes_sync(&ctx, Some("wlan0"));
+    let body = fs::read_to_string(&local_file).unwrap_or_default();
+    ensure_eq(
+        body.as_str(),
+        "192.168.50.0/24\n192.168.50.21/32\n2001:0db8:0050:0000:0000:0000:0000:0000/64\n",
+        "仅同步上游重叠的更窄网络，不含 p2p0 或 fe80",
+    )?;
+
+    // 切到蜂窝（无重叠）：清空 guest/host/local.routes
+    put(
+        &env.sysbin.join("addr.rmnet_data3"),
+        "5: rmnet_data3    inet 100.70.1.2/30 scope global rmnet_data3\n",
+    )?;
+    super::routes_sync(&ctx, Some("rmnet_data3"));
+    let cleared = fs::read_to_string(&local_file).unwrap_or_default();
+    ensure(cleared.is_empty(), "切到无冲突上游后清空 local.routes")
+}
+
+/// [`crate::net::guest_state_changed`] 在不依赖 netlink 事件时可立即感知 `openvpn.routes` 与 `guest/ipv6` 变化。
+///
+/// # Errors
+///
+/// 准备文件失败或任一检查不成立时返回 [`Failure`]。
+#[test]
+fn guest_state_changed_detects_routes_and_ipv6_updates() -> Result<(), Failure> {
+    let (_tmp, env) = setup()?;
+    let cfg = Config::load(&env);
+    let ctx = NetCtx::new(&env, &cfg);
+    put(&guest_routes_file(&ctx), "10.58.88.0/24\n")?;
+    put(
+        &env.run_dir().join("vpn.cksum"),
+        &format!("{}\n", super::routes_file_cksum(&ctx)),
+    )?;
+    put(&env.run_dir().join("net.v6"), "")?;
+    put(&env.run_dir().join("guest/guest/ipv6"), "0\n")?;
+    ensure(
+        !crate::net::guest_state_changed(&env),
+        "路由与 IPv6 状态均未变化时返回 false",
+    )?;
+
+    put(&guest_routes_file(&ctx), "10.58.88.0/24\n192.168.50.0/24\n")?;
+    ensure(
+        crate::net::guest_state_changed(&env),
+        "openvpn.routes 变化立即返回 true",
+    )?;
+
+    put(
+        &env.run_dir().join("vpn.cksum"),
+        &format!("{}\n", super::routes_file_cksum(&ctx)),
+    )?;
+    ensure(
+        !crate::net::guest_state_changed(&env),
+        "校验和追平后恢复 false",
+    )?;
+
+    put(&env.run_dir().join("guest/guest/ipv6"), "1\n")?;
+    ensure(
+        crate::net::guest_state_changed(&env),
+        "guest/ipv6 切换为 1 时立即返回 true",
+    )
+}

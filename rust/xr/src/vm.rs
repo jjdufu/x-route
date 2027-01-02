@@ -494,6 +494,7 @@ fn prepare_ctl_dirs(env: &Env, run: &Path) -> PathBuf {
         "guest/stats.cap",
         "host/backup.cmd",
         "host/backup.in.tar.gz",
+        "host/local.routes",
         "guest/backup.ack",
         "guest/backup.tar.gz",
         "guest/backup.cap",

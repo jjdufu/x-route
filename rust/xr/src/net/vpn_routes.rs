@@ -235,11 +235,13 @@ pub(crate) struct RouteCheck {
     pub(crate) rejected: Vec<Rejected>,
 }
 
-/// 不能下发的网段，分两类。
+/// 不能下发的网段，分三类。
 #[derive(Debug, Default)]
 struct BusyNets {
     /// `XRouter` 保留网段：永远不会放行。
     reserved: Vec<String>,
+    /// 当前上游接口的网段：同时用于同步给客机做 `eth0` 优先退让。
+    upstream: Vec<String>,
     /// 当前上游与共享接口的本地网段：随网络切换变化。
     local: Vec<String>,
 }
@@ -316,6 +318,7 @@ fn busy_nets(ctx: &NetCtx<'_>, up_override: Option<&str>) -> BusyNets {
             "169.254.0.0/16".to_owned(),
             format!("{XR_NET6}::/64"),
         ],
+        upstream: Vec::new(),
         local: Vec::new(),
     };
     if let Ok(hs_gw) = fs::read_to_string(ctx.env.run_dir().join("net.hs_gw")) {
@@ -323,14 +326,17 @@ fn busy_nets(ctx: &NetCtx<'_>, up_override: Option<&str>) -> BusyNets {
             .extend(hs_gw.split_whitespace().map(str::to_owned));
     }
     let up_file = fs::read_to_string(ctx.env.run_dir().join("net.up_if")).unwrap_or_default();
-    let up = up_override.unwrap_or_else(|| up_file.trim());
-    let mut ifaces = Vec::new();
-    if !up.trim().is_empty() {
-        ifaces.push(up.trim().to_owned());
+    let up = up_override.unwrap_or_else(|| up_file.trim()).trim();
+    let locals = local_net_ifaces(ctx);
+    if !up.is_empty() {
+        let up_addrs = iface_addrs(ctx, up);
+        busy.local.extend(up_addrs.iter().cloned());
+        busy.upstream = up_addrs;
     }
-    ifaces.extend(local_net_ifaces(ctx));
-    for iface in ifaces {
-        busy.local.extend(iface_addrs(ctx, &iface));
+    for iface in locals {
+        if iface != up {
+            busy.local.extend(iface_addrs(ctx, &iface));
+        }
     }
     busy
 }
@@ -347,8 +353,77 @@ fn dedup_routes(raw_list: Vec<String>) -> Vec<String> {
 /// 可下发路由的上限。
 const ROUTE_LIMIT: usize = 64;
 
-/// 按指定上游（`None` 时读 `run/net.up_if`）检查客机推送的路由。
-fn routes_check_with_up(ctx: &NetCtx<'_>, up_override: Option<&str>) -> RouteCheck {
+/// 把 `IPv4`/`IPv6` 地址前缀清零主机位，返回规范网络号 `网络/前缀`；链路本地 `IPv6` 或无法解析时返回 `None`。
+fn aligned_network(raw: &str) -> Option<String> {
+    let norm = norm_route(raw)?;
+    if is_ip6_cidr(&norm) {
+        if cidr::v6_is_ll(&norm) {
+            return None;
+        }
+        let (addr, plen_s) = norm.split_once('/')?;
+        let plen = plen_s.parse::<u8>().ok()?;
+        let expanded = cidr::ip6_expand(addr)?;
+        let masked = cidr::ip6_mask(&expanded, plen)?;
+        let formatted = cidr::ip6_format(&masked)?;
+        Some(format!("{formatted}/{plen}"))
+    } else {
+        cidr::network(&norm)
+    }
+}
+
+/// 返回已重叠的两条路由中前缀更长（范围更窄）者的网络号。
+fn narrower_network(route: &str, with: &str) -> Option<String> {
+    let route_net = aligned_network(route)?;
+    let with_net = aligned_network(with)?;
+    let route_plen = route_net.split_once('/')?.1.parse::<u8>().ok()?;
+    let with_plen = with_net.split_once('/')?.1.parse::<u8>().ok()?;
+    if route_plen >= with_plen {
+        Some(route_net)
+    } else {
+        Some(with_net)
+    }
+}
+
+/// 从被本地退让的 `VPN` 路由中筛出与当前上游接口重叠的网段（有序去重），供客机优先直出 `eth0`。
+fn upstream_bypass_routes(rejected: &[Rejected], up_addrs: &[String]) -> Vec<String> {
+    let mut nets = BTreeSet::new();
+    for item in rejected {
+        if item.kind != RejectKind::Local {
+            continue;
+        }
+        if let Some(up_addr) = first_overlap(&item.route, up_addrs)
+            && let Some(net) = narrower_network(&item.route, up_addr)
+        {
+            nets.extend(iter::once(net));
+        }
+    }
+    nets.into_iter().collect()
+}
+
+/// 把客机需优先直出 `eth0` 的上游本地退让网段写入 `run/guest/host/local.routes`（仅在目录存在且内容变化时写入）。
+fn sync_guest_local_routes(ctx: &NetCtx<'_>, routes: &[String]) {
+    let host_dir = ctx.env.run_dir().join("guest/host");
+    if !host_dir.is_dir() {
+        return;
+    }
+    let body = if routes.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", routes.join("\n"))
+    };
+    let path = host_dir.join("local.routes");
+    if fsx::write_if_changed_logged(ctx.env, &path, &body) {
+        dlog(
+            ctx.env,
+            ctx.cfg,
+            "vpn",
+            &format!("已同步客机本地退让网段：[{}]", routes.join(" ")),
+        );
+    }
+}
+
+/// 按指定上游（`None` 时读 `run/net.up_if`）检查客机推送的路由，并返回与上游重叠的本地退让网段。
+fn routes_check_with_up(ctx: &NetCtx<'_>, up_override: Option<&str>) -> (RouteCheck, Vec<String>) {
     let busy = busy_nets(ctx, up_override);
     let mut check = RouteCheck::default();
     let mut valid_set = BTreeSet::new();
@@ -378,13 +453,14 @@ fn routes_check_with_up(ctx: &NetCtx<'_>, up_override: Option<&str>) -> RouteChe
             }),
     );
     check.valid = valid_set.into_iter().collect();
-    check
+    let bypass = upstream_bypass_routes(&check.rejected, &busy.upstream);
+    (check, bypass)
 }
 
 /// 检查客机推送的路由：先按规范写法去重，再逐条判定；可下发的超过 64 条时，第 65 条起都记为 `Limit`。
 #[must_use]
 pub(crate) fn routes_check(ctx: &NetCtx<'_>) -> RouteCheck {
-    routes_check_with_up(ctx, None)
+    routes_check_with_up(ctx, None).0
 }
 
 /// 筛出可以安装的 `VPN` 路由（即 `routes_check` 的 `valid`）：规范化、去重、跳过默认路由，拒绝格式错误、主机位非 0、与现有网段重叠的项，最多 64 条。
@@ -549,10 +625,11 @@ pub(crate) fn routes_file_cksum(ctx: &NetCtx<'_>) -> String {
         .map_or_else(|_| "none".to_owned(), |bytes| cksum_crc_like(&bytes))
 }
 
-/// 让已安装路由与 [`routes_check`] 的结果一致：删多余、补缺失，写 `run/routes.active`、`run/routes.rejected` 与 `run/vpn.cksum`；变化时写日志。
+/// 让已安装路由与 [`routes_check`] 的结果一致：删多余、补缺失，同步客机上游本地退让网段，写 `run/routes.active`、`run/routes.rejected` 与 `run/vpn.cksum`；变化时写日志。
 pub(crate) fn routes_sync(ctx: &NetCtx<'_>, up_override: Option<&str>) {
-    let check = routes_check_with_up(ctx, up_override);
+    let (check, bypass) = routes_check_with_up(ctx, up_override);
     sync_rejected(ctx, &check.rejected);
+    sync_guest_local_routes(ctx, &bypass);
     let want = check.valid;
     let active_path = ctx.env.run_dir().join("routes.active");
     let have: Vec<String> = fs::read_to_string(&active_path)

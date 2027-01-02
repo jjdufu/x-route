@@ -19,6 +19,8 @@ rem="${trusted_ip:-${untrusted_ip:-}}"
 /usr/libexec/xrouter-tunmtu proto "$dev" "$p" "${tun_mtu:-}"
 /usr/libexec/xrouter-tunmtu apply
 /usr/libexec/xrouter-vpnstat
+# openvpn-hotplug up 触发早于 net_route_v4_add 与 DCO peer 就绪，1 秒后补报一次以秒级同步路由到手机
+( sleep 1; /usr/libexec/xrouter-vpnstat ) </dev/null >/dev/null 2>&1 &
 if [ ! -d /var/run/xrouter ]; then
   ST=/tmp/xrouter-guest
   routes="$(tr '\n' ' ' < "$ST/openvpn.routes" 2>/dev/null)"

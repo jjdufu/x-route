@@ -48,8 +48,21 @@ handle_sync_cmd() {
 }
 
 # net-gen-begin：上游变化（host/net.gen="<序号> <接口|none>"）：
-# 每次变化都清理 conntrack；切到真实上游（非 none）时重启 OpenVPN 立即打断 300s 退避并避免降权配置下 SIGHUP 失败，
-# 断网（none）时不打扰 OpenVPN，避免无网期间把退避间隔推高到 300 秒。
+# 每次变化都清理 conntrack；断网（none）时停止 OpenVPN，避免通宵 ENETUNREACH 循环与 --persist-tun 假在线黑洞；
+# 切到真实上游（非 none）时重启 OpenVPN（含此前因断网暂停的已启用配置），立即打断退避并建立新连接。
+ovpn_any_enabled() {
+  command -v uci >/dev/null 2>&1 || return 0
+  uci -q show openvpn 2>/dev/null | awk -F= '
+    /^openvpn\.[A-Za-z0-9_]+\.enabled=/ {
+      s = $1; sub(/^openvpn\./, "", s); sub(/\.enabled$/, "", s)
+      if (s == "custom_config" || s == "sample_server" || s == "sample_client") next
+      v = $2; gsub(/^'\''|'\''$/, "", v)
+      if (v == "1" || v == "yes" || v == "true" || v == "on") { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
 handle_net_gen() {
   ng="$(cat "${CTL}/host/net.gen" 2>/dev/null)"
   if [ -n "$ng" ] && [ "$ng" != "$lastnetgen" ]; then
@@ -58,6 +71,7 @@ handle_net_gen() {
     ng_up="${ng#* }"
     if [ -n "$ng_up" ] && [ "$ng_up" != "$ng" ] && [ "$ng_up" != none ]; then
       if pidof openvpn >/dev/null 2>&1; then
+        ovpn_paused=0
         if [ -x "$INIT_OVPN" ]; then
           "$INIT_OVPN" restart >/dev/null 2>&1 || true
         else
@@ -66,18 +80,71 @@ handle_net_gen() {
           done
         fi
         logger -t xrouter "上游切换（${ng}），已清理 conntrack 并重启隧道立即重连"
+      elif [ "${ovpn_paused:-0}" = 1 ]; then
+        ovpn_paused=0
+        if [ -x "$INIT_OVPN" ] && ovpn_any_enabled; then
+          "$INIT_OVPN" restart >/dev/null 2>&1 || true
+          logger -t xrouter "上游切换（${ng}），已清理 conntrack 并恢复隧道"
+        else
+          logger -t xrouter "上游切换（${ng}），已清理 conntrack"
+        fi
       else
         logger -t xrouter "上游切换（${ng}），已清理 conntrack"
       fi
     else
-      logger -t xrouter "上游断开（${ng}），已清理 conntrack"
+      if pidof openvpn >/dev/null 2>&1 && [ -x "$INIT_OVPN" ]; then
+        "$INIT_OVPN" stop >/dev/null 2>&1 || true
+        ovpn_paused=1
+        logger -t xrouter "上游断开（${ng}），已清理 conntrack 并暂停隧道"
+      else
+        logger -t xrouter "上游断开（${ng}），已清理 conntrack"
+      fi
     fi
   fi
 }
 # net-gen-end
 
+# local-routes-begin：同步手机侧本地直连退让网段（host/local.routes），在客侧以 metric 50 指向 eth0 网关，
+# 压过 OpenVPN 推送的 metric 200 同网段路由，避免办公室/家庭 Wi-Fi 下 OpenClash 域名直连或热点设备误走 tun*。
+handle_local_routes() {
+  _lf="${CTL}/host/local.routes"
+  _lcur=""
+  [ -f "$_lf" ] && _lcur="$(awk 'NF { printf "%s%s", (n++ ? " " : ""), $1 }' "$_lf" 2>/dev/null)"
+  [ "$_lcur" = "$lastlocalrt" ] && return 0
+  _lgw="$(uci -q get network.lan.gateway 2>/dev/null)"
+  _lgw6="$(uci -q get network.lan.ip6gw 2>/dev/null)"
+  for _lold in $lastlocalrt; do
+    case " $_lcur " in *" $_lold "*) continue ;; esac
+    case "$_lold" in
+      *:*) ip -6 route del "$_lold" dev eth0 metric 50 2>/dev/null || true ;;
+      *)   ip -4 route del "$_lold" dev eth0 metric 50 2>/dev/null || true ;;
+    esac
+  done
+  _lok=1
+  for _lnew in $_lcur; do
+    case "$_lnew" in
+      ''|*[!0-9a-fA-F.:/]*) continue ;;
+      *:*)
+        if [ -n "$_lgw6" ]; then
+          ip -6 route replace "$_lnew" via "$_lgw6" dev eth0 metric 50 2>/dev/null || true
+        fi
+        ;;
+      *)
+        if [ -n "$_lgw" ]; then
+          ip -4 route replace "$_lnew" via "$_lgw" dev eth0 metric 50 2>/dev/null || true
+        else
+          _lok=0
+        fi
+        ;;
+    esac
+  done
+  [ "$_lok" = 1 ] && lastlocalrt="$_lcur"
+}
+# local-routes-end
+
 watch_loop() {
   last=""; last6=""; lastwan=""; lastdiag=""; lasths=""; lastmtu=""; lasttun=""; lasttime=""; lastacct=""; laststats=""; lastbackup=""; lastsync=""
+  lastlocalrt=""; ovpn_paused=0; diag_pid=""
   lastnetgen="$(cat "${CTL}/host/net.gen" 2>/dev/null)"
   # 上报热点接管能力与状态（手机侧据此判断系统盘是否支持）
   /usr/libexec/xrouter-hotspot status > "${CTL}/guest/hotspot.tmp" && mv -f "${CTL}/guest/hotspot.tmp" "${CTL}/guest/hotspot"
@@ -86,6 +153,7 @@ watch_loop() {
     cmd="$(cat "${CTL}/host/openvpn.cmd" 2>/dev/null)"
     if [ -n "$cmd" ] && [ "$cmd" != "$last" ]; then
       last="$cmd"
+      ovpn_paused=0
       apply_vpn_cmd
     else
       poll_vpn_uci
@@ -94,6 +162,7 @@ watch_loop() {
     if [ -n "$c6" ] && [ "$c6" != "$last6" ]; then
       last6="$c6"
       /usr/libexec/xrouter-ipv6 "${c6%% *}"
+      lastlocalrt=""
     fi
     wan="$(cat "${CTL}/host/ipv6.wan" 2>/dev/null)"
     if [ "$wan" != "$lastwan" ]; then
@@ -126,6 +195,7 @@ watch_loop() {
       [ -x /usr/libexec/xrouter-hotspot ] && /usr/libexec/xrouter-hotspot mtu
     fi
     handle_net_gen
+    handle_local_routes
     ts="$(tun_sig)"
     if [ "$ts" != "$lasttun" ]; then
       lasttun="$ts"
@@ -159,12 +229,17 @@ watch_loop() {
       /usr/libexec/xrouter-backup "${bc%% *}" "${bc#* }"
     fi
     # backup-cmd-end
-    # 调试快照：手机侧写 host/diag.cmd="snap <ts>"，这里生成后整体替换 guest/diag.txt（首行回显 ts）
+    # 调试快照：手机侧写 host/diag.cmd="snap <ts>"，异步单飞执行以免阻塞切网与路由同步
     dc="$(cat "${CTL}/host/diag.cmd" 2>/dev/null)"
     if [ -n "$dc" ] && [ "$dc" != "$lastdiag" ]; then
-      lastdiag="$dc"
-      { echo "ts=${dc#snap }"; /usr/libexec/xrouter-diag; } > "${CTL}/guest/diag.tmp" 2>&1
-      mv -f "${CTL}/guest/diag.tmp" "${CTL}/guest/diag.txt"
+      if [ -z "$diag_pid" ] || ! kill -0 "$diag_pid" 2>/dev/null; then
+        lastdiag="$dc"
+        (
+          { echo "ts=${dc#snap }"; /usr/libexec/xrouter-diag; } > "${CTL}/guest/diag.tmp.$$" 2>&1 \
+            && mv -f "${CTL}/guest/diag.tmp.$$" "${CTL}/guest/diag.txt"
+        ) </dev/null >/dev/null 2>&1 &
+        diag_pid=$!
+      fi
     fi
     handle_sync_cmd
     refresh_routes
@@ -185,6 +260,7 @@ start_service() {
   echo 1 > "${CTL}/guest/stats.cap"
   echo 1 > "${CTL}/guest/backup.cap"
   echo 1 > "${CTL}/guest/sync.cap"
+  [ -w /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ] && echo 1 > /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal 2>/dev/null
   chmod 0755 /etc/openvpn/xrouter-up.sh /etc/openvpn/xrouter-down.sh /etc/hotplug.d/openvpn/90-xrouter 2>/dev/null || true
   /usr/libexec/xrouter-ipv6 boot
   /usr/libexec/xrouter-acct init
